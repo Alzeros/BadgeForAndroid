@@ -1,9 +1,13 @@
 package com.pengtou.badgelite
 
 import android.Manifest
+import android.content.ClipData
+import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
@@ -12,6 +16,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -19,12 +24,14 @@ import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.screens.MainScaffold
 import com.pengtou.badgelite.ui.theme.BadgeTheme
 import kotlinx.coroutines.launch
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     private enum class PendingBleRequest { SCAN, RECONNECT }
 
     private val viewModel: BadgeViewModel by viewModels()
     private var pendingBleRequest = PendingBleRequest.SCAN
+    private var pendingInstallFile: File? = null
 
     private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -67,6 +74,12 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.installRequests.collect { file -> requestInstall(file) }
+            }
+        }
+
         setContent {
             BadgeTheme {
                 MainScaffold(
@@ -93,9 +106,57 @@ class MainActivity : ComponentActivity() {
         viewModel.onForeground()
     }
 
+    override fun onResume() {
+        super.onResume()
+        val pending = pendingInstallFile ?: return
+        pendingInstallFile = null
+        if (packageManager.canRequestPackageInstalls()) {
+            launchInstaller(pending)
+        } else {
+            viewModel.note("未开启安装权限，请在「检查更新」中重新下载安装")
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         viewModel.onBackground()
+    }
+
+    private fun requestInstall(file: File) {
+        if (!file.exists()) {
+            viewModel.note("安装包不存在，请重新下载")
+            return
+        }
+        if (!packageManager.canRequestPackageInstalls()) {
+            pendingInstallFile = file
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (_: Throwable) {
+                pendingInstallFile = null
+                viewModel.note("请在系统设置中允许安装未知应用后重试")
+            }
+            return
+        }
+        launchInstaller(file)
+    }
+
+    private fun launchInstaller(file: File) {
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                clipData = ClipData.newRawUri("apk", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            viewModel.note("无法调起安装，请稍后重试")
+        }
     }
 
     private fun requestBlePermissionsAndScan() {

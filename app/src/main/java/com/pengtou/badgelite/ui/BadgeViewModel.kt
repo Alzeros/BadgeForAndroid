@@ -6,11 +6,14 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.pengtou.badgelite.BadgeApp
+import com.pengtou.badgelite.BuildConfig
 import com.pengtou.badgelite.data.ai.GenerateResult
 import com.pengtou.badgelite.data.ble.BadgeBleListener
 import com.pengtou.badgelite.data.ble.BadgeBleManager
 import com.pengtou.badgelite.data.cast.WifiCastServer
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
+import com.pengtou.badgelite.data.update.DownloadResult
+import com.pengtou.badgelite.data.update.UpdateCheckResult
 import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.protocol.AiServiceConfig
 import com.pengtou.badgelite.protocol.BadgeDevice
@@ -19,6 +22,7 @@ import com.pengtou.badgelite.protocol.BadgeStatus
 import com.pengtou.badgelite.protocol.JpegValidator
 import com.pengtou.badgelite.protocol.NearbyNetwork
 import com.pengtou.badgelite.protocol.PictureMeta
+import com.pengtou.badgelite.protocol.UpdateProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +38,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
@@ -47,12 +52,17 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     private val galleryCache = container.galleryCache
     private val aiVault = container.aiVault
     private val aiClient get() = container.aiClient
+    private val updateClient get() = container.updateClient
 
     private val _ui = MutableStateFlow(BadgeUiState())
     val ui: StateFlow<BadgeUiState> = _ui.asStateFlow()
 
     private val _toasts = Channel<String>(Channel.BUFFERED)
     val toasts: Flow<String> = _toasts.receiveAsFlow()
+
+    private val _installRequests = Channel<File>(Channel.BUFFERED)
+    val installRequests: Flow<File> = _installRequests.receiveAsFlow()
+    private var autoUpdateChecked = false
 
     // Serializes binding/session state touched by off-main BLE callbacks with the main thread.
     private val stateLock = Any()
@@ -181,6 +191,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onForeground() {
         ble.setForeground(true)
+        if (!autoUpdateChecked) checkUpdate(manual = false)
         if (pollJob == null) {
             pollJob = viewModelScope.launch {
                 while (isActive) {
@@ -1718,6 +1729,105 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update { it.copy(feedback = "网络异常或请求超时，请先核对用量再重试") }
             } finally {
                 _ui.update { it.copy(generating = false) }
+            }
+        }
+    }
+
+    fun checkUpdate(manual: Boolean = true) {
+        val st = _ui.value
+        if (st.updateChecking || st.updateDownloading) return
+        _ui.update { it.copy(updateChecking = true) }
+        viewModelScope.launch {
+            try {
+                when (val res = updateClient.fetchLatest(BuildConfig.VERSION_NAME)) {
+                    is UpdateCheckResult.Success -> {
+                        autoUpdateChecked = true
+                        val release = res.release
+                        val newer = UpdateProtocol.isNewerVersion(
+                            release.version,
+                            BuildConfig.VERSION_NAME
+                        )
+                        if (newer && !release.apkUrl.isNullOrEmpty()) {
+                            _ui.update {
+                                it.copy(
+                                    updateChecking = false,
+                                    updateChecked = true,
+                                    updateRelease = release,
+                                    updateDialogVisible = true
+                                )
+                            }
+                        } else {
+                            _ui.update {
+                                it.copy(
+                                    updateChecking = false,
+                                    updateChecked = true,
+                                    updateRelease = null,
+                                    updateDialogVisible = false
+                                )
+                            }
+                            if (manual) {
+                                note(if (newer) "新版本暂未提供安装包" else "当前已是最新版本")
+                            }
+                        }
+                    }
+                    is UpdateCheckResult.Failure -> {
+                        autoUpdateChecked = true
+                        _ui.update { it.copy(updateChecking = false) }
+                        if (manual) note(res.message)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                autoUpdateChecked = true
+                _ui.update { it.copy(updateChecking = false) }
+                if (manual) note("检查更新失败，请稍后重试")
+            }
+        }
+    }
+
+    fun dismissUpdateDialog() {
+        if (_ui.value.updateDownloading) return
+        _ui.update { it.copy(updateDialogVisible = false) }
+    }
+
+    fun downloadUpdate() {
+        val st = _ui.value
+        val release = st.updateRelease ?: return
+        val url = release.apkUrl ?: return
+        if (st.updateDownloading) return
+        _ui.update { it.copy(updateDownloading = true, updateProgress = 0) }
+        viewModelScope.launch {
+            try {
+                val dir = File(container.appContext.filesDir, "updates")
+                val dest = File(dir, "badge-update.apk")
+                when (val res = updateClient.download(url, dest) { percent ->
+                    _ui.update { cur ->
+                        if (cur.updateDownloading) cur.copy(updateProgress = percent) else cur
+                    }
+                }) {
+                    is DownloadResult.Success -> {
+                        _ui.update {
+                            it.copy(
+                                updateDownloading = false,
+                                updateProgress = 100,
+                                updateDialogVisible = false,
+                                updateRelease = null
+                            )
+                        }
+                        _installRequests.trySend(res.file)
+                    }
+                    is DownloadResult.Failure -> {
+                        _ui.update { it.copy(updateDownloading = false) }
+                        note(res.message)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                _ui.update { it.copy(updateDownloading = false) }
+                throw ce
+            } catch (_: Throwable) {
+                _ui.update { it.copy(updateDownloading = false) }
+                note("下载失败，请检查网络后重试")
             }
         }
     }

@@ -6,6 +6,7 @@ import com.pengtou.badgelite.protocol.BadgeDevice
 import com.pengtou.badgelite.protocol.BadgeStatus
 import com.pengtou.badgelite.protocol.NearbyNetwork
 import com.pengtou.badgelite.protocol.PictureMeta
+import com.pengtou.badgelite.protocol.UpdateRelease
 
 data class ConfirmDialogState(
     val title: String,
@@ -105,6 +106,14 @@ data class BadgeUiState(
     val generating: Boolean = false,
     val feedback: String = "",
     val generatedBitmap: Bitmap? = null,
+
+    // 应用更新
+    val updateChecking: Boolean = false,
+    val updateChecked: Boolean = false,
+    val updateRelease: UpdateRelease? = null,
+    val updateDialogVisible: Boolean = false,
+    val updateDownloading: Boolean = false,
+    val updateProgress: Int = 0,
 
     // 弹窗
     val dialog: ConfirmDialogState? = null

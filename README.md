@@ -12,6 +12,7 @@
 - 万人同频（局域网 UDP 广播 + TCP 拉图）
 - 内置主题图库、本地作品收藏/搜索/重命名/批量发送
 - 相册圆框裁剪、AI 生图、本地安全存储
+- 应用内检查更新：启动时和「我的 → 检查更新」查询 GitHub Releases 最新版本，提供下载并调起系统安装
 
 ## 本地开发
 
@@ -88,6 +89,14 @@ git push origin v0.1.1
 - 留空则只构建并上传 Actions 产物，不创建 Release。
 
 > 首次从之前手动安装的 Debug 包切换到正式签名包时，需要卸载旧包后重新安装一次；之后所有版本签名一致，可直接覆盖升级。
+
+### 应用内更新
+
+已安装应用会在启动时静默检查 `GitHub Releases` 最新版本（也可在「我的 → 检查更新」手动检查），发现 `VERSION_NAME` 更大的版本且 Release 中附有 `.apk` 资产时弹窗提示，确认后下载并调起系统安装器：
+
+- 首次使用需在系统设置中允许本应用「安装未知应用」（`REQUEST_INSTALL_PACKAGES`），之后更新只需在安装器里确认；
+- Release 资产需为 `.apk` 文件（本仓库 `Android Release` workflow 会自动上传 `BadgeForAndroid-v<版本>.apk`，并优先选择该文件）；
+- 更新源地址是 `protocol/UpdateProtocol.kt` 中的 `LATEST_RELEASE_API`（当前指向 `Alzeros/BadgeForAndroid` 的 GitHub Releases）。
 
 ### 本地构建正式包（可选）
 

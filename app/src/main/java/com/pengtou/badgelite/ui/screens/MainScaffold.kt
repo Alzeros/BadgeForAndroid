@@ -44,6 +44,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pengtou.badgelite.BuildConfig
 import com.pengtou.badgelite.R
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.theme.BadgeColors
@@ -202,6 +203,45 @@ fun MainScaffold(
                     Text(
                         text = dlg.confirmLabel,
                         color = if (dlg.destructive) BadgeColors.Danger else BadgeColors.Pink
+                    )
+                }
+            }
+        )
+    }
+
+    // 应用更新弹窗
+    val release = state.updateRelease
+    if (state.updateDialogVisible && release != null) {
+        val downloading = state.updateDownloading
+        AlertDialog(
+            onDismissRequest = { vm.dismissUpdateDialog() },
+            containerColor = BadgeColors.Panels,
+            titleContentColor = Color.White,
+            textContentColor = BadgeColors.Muted,
+            title = { Text("发现新版本 v${release.version}") },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text("当前版本 v${BuildConfig.VERSION_NAME}")
+                    if (release.notes.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(release.notes)
+                    }
+                    if (downloading) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("正在下载 ${state.updateProgress}%…", color = BadgeColors.Pink)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(enabled = !downloading, onClick = { vm.dismissUpdateDialog() }) {
+                    Text("稍后", color = BadgeColors.Muted)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !downloading, onClick = { vm.downloadUpdate() }) {
+                    Text(
+                        text = if (downloading) "下载中 ${state.updateProgress}%" else "立即更新",
+                        color = if (downloading) BadgeColors.Muted else BadgeColors.Pink
                     )
                 }
             }

@@ -130,6 +130,18 @@ fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
     ) { vm.showAiConfig() }
     SettingRow("家长守护", "未接入") { vm.note("内容审核与使用时段尚未接入") }
     SettingRow("隐私设置", "本机存储") { vm.note("照片只在本机裁剪，不上传至网络") }
+    val updateValue = when {
+        state.updateChecking -> "检查中…"
+        state.updateDownloading -> "下载中 ${state.updateProgress}%"
+        state.updateRelease != null -> "发现 v${state.updateRelease.version}"
+        state.updateChecked -> "已是最新"
+        else -> "点击检查"
+    }
+    SettingRow(
+        "检查更新",
+        updateValue,
+        enabled = !state.updateChecking && !state.updateDownloading
+    ) { vm.checkUpdate() }
     Text(
         text = "当前版本 v${BuildConfig.VERSION_NAME}",
         color = BadgeColors.Muted,
