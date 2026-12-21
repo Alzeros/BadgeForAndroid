@@ -3,6 +3,7 @@ package com.pengtou.badgelite.data
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import com.pengtou.badgelite.data.image.ImageProcessor
 import com.pengtou.badgelite.data.storage.GalleryCache
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
@@ -116,7 +117,7 @@ class StorageLogicTest {
 
     @Test
     fun localWorksLogicPreservesIndexSlotsAndValidatesFilenames() {
-        assertEquals(12, LocalWorksLogic.THEME_TITLES.size)
+        assertEquals(24, LocalWorksLogic.THEME_TITLES.size)
         assertTrue(LocalWorksLogic.isValidWorkFilename("art_1700000000123.png"))
         assertFalse(LocalWorksLogic.isValidWorkFilename("art_.png"))
         assertFalse(LocalWorksLogic.isValidWorkFilename("../art_1.png"))
@@ -127,17 +128,78 @@ class StorageLogicTest {
 
         val photos = listOf("art_100.png", "art_200.png")
         val names = listOf("一", "二")
-        val updatedPhotos = LocalWorksLogic.markDeletedSlot(photos, 12)
-        val updatedNames = LocalWorksLogic.markDeletedSlot(names, 12)
+        val updatedPhotos = LocalWorksLogic.markDeletedSlot(photos, 24)
+        val updatedNames = LocalWorksLogic.markDeletedSlot(names, 24)
         assertEquals(listOf("", "art_200.png"), updatedPhotos)
         assertEquals(listOf("", "二"), updatedNames)
         assertEquals(photos, LocalWorksLogic.markDeletedSlot(photos, 5))
         assertEquals(photos, LocalWorksLogic.markDeletedSlot(photos, 99))
-        assertEquals("二", LocalWorksLogic.workTitle(13, updatedNames))
-        assertEquals("我的作品 1", LocalWorksLogic.workTitle(12, updatedNames))
-        assertEquals("我的作品 3", LocalWorksLogic.workTitle(14, updatedNames))
+        assertEquals("二", LocalWorksLogic.workTitle(25, updatedNames))
+        assertEquals("我的作品 1", LocalWorksLogic.workTitle(24, updatedNames))
+        assertEquals("我的作品 3", LocalWorksLogic.workTitle(26, updatedNames))
         assertEquals("术式反转 · 赫", LocalWorksLogic.workTitle(0, updatedNames))
         assertEquals("五条悟 · 剧场版特写", LocalWorksLogic.workTitle(11, updatedNames))
+        assertEquals("极光夜幕", LocalWorksLogic.workTitle(12, updatedNames))
+        assertEquals("流光线条", LocalWorksLogic.workTitle(23, updatedNames))
+    }
+
+    @Test
+    fun localWorksLogicMigratesLegacyThemeReferences() {
+        val migrated = LocalWorksLogic.migrateThemeReferences(
+            chosen = 14,
+            favorites = listOf(15, 12, 3, 11),
+            oldThemeCount = 12,
+            delta = 12
+        )
+        assertEquals(26, migrated.chosen)
+        assertEquals(listOf(27, 24, 3, 11), migrated.favorites)
+
+        val themeOnly = LocalWorksLogic.migrateThemeReferences(3, listOf(11, 0), 12, 12)
+        assertEquals(3, themeOnly.chosen)
+        assertEquals(listOf(11, 0), themeOnly.favorites)
+
+        val noDelta = LocalWorksLogic.migrateThemeReferences(5, listOf(0, 11), 12, 0)
+        assertEquals(5, noDelta.chosen)
+        assertEquals(listOf(0, 11), noDelta.favorites)
+
+        val empty = LocalWorksLogic.migrateThemeReferences(0, emptyList(), 12, 12)
+        assertEquals(0, empty.chosen)
+        assertEquals(emptyList<Int>(), empty.favorites)
+    }
+
+    @Test
+    fun localWorksRepositoryMigratesLegacyUserWorkIdsOnce() = runTest {
+        val prefsDir = tmp.newFolder("prefs_migrate")
+        val filesDir = tmp.newFolder("files_migrate")
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(prefsDir, "badge_prefs_migrate.preferences_pb") }
+        )
+        // 模拟旧版 v0.1.0 数据：12 张预置图，两幅用户作品占用 id 12/13
+        dataStore.edit { prefs ->
+            prefs[intPreferencesKey("chosen")] = 13
+            prefs[stringPreferencesKey("favorites")] = "[13,5,12,0]"
+            prefs[stringPreferencesKey("photos")] = "[\"art_1.png\",\"art_2.png\"]"
+            prefs[stringPreferencesKey("workNames")] = "[\"作品一\",\"作品二\"]"
+        }
+        val repo = LocalWorksRepository(dataStore, filesDir)
+        repo.migrateThemeOffsets()
+        val migrated = repo.stateFlow.first()
+        assertEquals(25, migrated.chosen)
+        assertEquals(listOf(25, 5, 24, 0), migrated.favorites)
+        assertEquals(listOf("art_1.png", "art_2.png"), migrated.photos)
+        assertEquals("作品一", LocalWorksLogic.workTitle(24, migrated.workNames))
+        assertEquals("作品二", LocalWorksLogic.workTitle(25, migrated.workNames))
+
+        // 幂等：再次迁移不会重复偏移
+        repo.migrateThemeOffsets()
+        val again = repo.stateFlow.first()
+        assertEquals(25, again.chosen)
+        assertEquals(listOf(25, 5, 24, 0), again.favorites)
+
+        // 迁移后新建作品从新基准继续编号
+        val newId = repo.addWorkPng(byteArrayOf(1, 2, 3))
+        assertEquals(26, newId)
     }
 
     @Test
@@ -223,12 +285,12 @@ class StorageLogicTest {
         val png2 = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 2)
         val id1 = repo.addWorkPng(png1)
         val id2 = repo.addWorkPng(png2)
-        assertEquals(12, id1)
-        assertEquals(13, id2)
+        assertEquals(24, id1)
+        assertEquals(25, id2)
 
         val afterAdd = repo.stateFlow.first()
         assertEquals(2, afterAdd.photos.size)
-        assertEquals(listOf(13, 12), afterAdd.favorites)
+        assertEquals(listOf(25, 24), afterAdd.favorites)
         assertNotEquals(afterAdd.photos[0], afterAdd.photos[1])
         assertTrue(LocalWorksLogic.isValidWorkFilename(afterAdd.photos[0]))
         assertTrue(LocalWorksLogic.isValidWorkFilename(afterAdd.photos[1]))
@@ -243,31 +305,31 @@ class StorageLogicTest {
         assertNull(repo.workFile("../escape.png"))
 
         // Rename second work first (verifies padding workNames with "")
-        repo.renameWork(13, "  第二幅作品  ")
-        repo.renameWork(12, "第一幅作品")
-        repo.renameWork(12, "   ") // blank ignored
+        repo.renameWork(25, "  第二幅作品  ")
+        repo.renameWork(24, "第一幅作品")
+        repo.renameWork(24, "   ") // blank ignored
         repo.renameWork(0, "不可改主题") // theme ID ignored
         assertEquals(listOf("第一幅作品", "第二幅作品"), repo.stateFlow.first().workNames)
 
         // Non-favorite work cannot be deleted
-        repo.setFavorites(listOf(13))
-        assertFalse(repo.deleteWork(12))
+        repo.setFavorites(listOf(25))
+        assertFalse(repo.deleteWork(24))
         assertTrue(file1.exists())
 
-        // Restore favorite, set chosen to 12, then delete 12 -> resets chosen to 0 and preserves empty slot
-        repo.setFavorites(listOf(13, 12))
-        repo.setChosen(12)
-        assertTrue(repo.deleteWork(12))
+        // Restore favorite, set chosen to 24, then delete 24 -> resets chosen to 0 and preserves empty slot
+        repo.setFavorites(listOf(25, 24))
+        repo.setChosen(24)
+        assertTrue(repo.deleteWork(24))
         assertFalse(file1.exists())
         assertTrue(file2.exists())
 
         val afterDelete = repo.stateFlow.first()
         assertEquals(0, afterDelete.chosen)
-        assertEquals(listOf(13), afterDelete.favorites)
+        assertEquals(listOf(25), afterDelete.favorites)
         assertEquals("", afterDelete.photos[0])
         assertEquals(afterAdd.photos[1], afterDelete.photos[1])
         assertEquals(listOf("", "第二幅作品"), afterDelete.workNames)
-        assertFalse(repo.deleteWork(12)) // already deleted
+        assertFalse(repo.deleteWork(24)) // already deleted
         assertFalse(repo.deleteWork(0)) // theme ID
     }
 
@@ -325,7 +387,7 @@ class StorageLogicTest {
 
     @Test
     fun imageProcessorCropBoundsAndSampleSizeMatchHarmonyMath() {
-        assertEquals(12, ImageProcessor.THEME_DRAWABLES.size)
+        assertEquals(24, ImageProcessor.THEME_DRAWABLES.size)
         assertEquals(1, ImageProcessor.computeSampleSize(0, 100))
         assertEquals(1, ImageProcessor.computeSampleSize(100, 0))
         assertEquals(1, ImageProcessor.computeSampleSize(-50, -50))

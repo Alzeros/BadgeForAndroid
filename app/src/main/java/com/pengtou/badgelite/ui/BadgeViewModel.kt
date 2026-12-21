@@ -164,6 +164,12 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         viewModelScope.launch {
+            try {
+                worksRepo.migrateThemeOffsets()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+            }
             worksRepo.stateFlow.collect { persisted ->
                 favoritesFromDisk = persisted.favorites
                 _ui.update {

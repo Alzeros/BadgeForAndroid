@@ -56,8 +56,43 @@ object LocalWorksLogic {
         "五条悟 · 高专立绘",
         "五条悟 · 高专墨镜",
         "五条悟 · 剧场版立绘",
-        "五条悟 · 剧场版特写"
+        "五条悟 · 剧场版特写",
+        "极光夜幕",
+        "霓虹日落",
+        "深海微光",
+        "樱花微风",
+        "薄荷晨雾",
+        "紫暮星云",
+        "琥珀余晖",
+        "青柠气泡",
+        "霜蓝冰晶",
+        "朱砂墨韵",
+        "像素星河",
+        "流光线条"
     )
+
+    /** 新增预置图之前的历史主题数量；旧版本用户作品 ID 从该值开始编号。 */
+    const val LEGACY_THEME_COUNT = 12
+
+    data class MigratedThemeRefs(
+        val chosen: Int,
+        val favorites: List<Int>
+    )
+
+    /**
+     * 预置图数量增加后，把旧版本用户作品的 ID（>= [oldThemeCount]）整体后移 [delta]，
+     * 避免与新插入的预置图 ID 冲突；主题 ID 不受影响。
+     */
+    fun migrateThemeReferences(
+        chosen: Int,
+        favorites: List<Int>,
+        oldThemeCount: Int,
+        delta: Int
+    ): MigratedThemeRefs {
+        if (delta <= 0 || oldThemeCount <= 0) return MigratedThemeRefs(chosen, favorites)
+        fun shift(id: Int) = if (id >= oldThemeCount) id + delta else id
+        return MigratedThemeRefs(shift(chosen), favorites.map(::shift))
+    }
 
     private val WORK_FILENAME_REGEX = Regex("^art_[0-9]+\\.png$")
 
@@ -68,11 +103,11 @@ object LocalWorksLogic {
         if (id in THEME_TITLES.indices) return THEME_TITLES[id]
         if (id < THEME_TITLES.size) return ""
         val custom = workNames.getOrNull(id - THEME_TITLES.size).orEmpty()
-        return custom.ifEmpty { "我的作品 ${id - 11}" }
+        return custom.ifEmpty { "我的作品 ${id - THEME_TITLES.size + 1}" }
     }
 
     /**
-     * User work IDs are `12 + index`. Deleting a work preserves an empty string slot
+     * User work IDs are `THEME_TITLES.size + index`. Deleting a work preserves an empty string slot
      * in `photos` and `workNames` so existing IDs of other works never drift.
      */
     fun markDeletedSlot(list: List<String>, id: Int): List<String> {
@@ -117,6 +152,35 @@ class LocalWorksRepository internal constructor(
         }
 
     suspend fun readTrustedDevice(): BondRef? = stateFlow.first().trustedDevice
+
+    /**
+     * 预置图数量变化后迁移本机持久化的 ID 引用（幂等）。
+     * 旧版本没有 themeCount 键，按 [LocalWorksLogic.LEGACY_THEME_COUNT] 处理。
+     */
+    suspend fun migrateThemeOffsets() {
+        workMutex.withLock {
+            dataStore.edit { prefs ->
+                val current = LocalWorksLogic.THEME_TITLES.size
+                val stored = prefs[KEY_THEME_COUNT] ?: LocalWorksLogic.LEGACY_THEME_COUNT
+                if (stored == current) return@edit
+                if (stored !in 1..current) {
+                    prefs[KEY_THEME_COUNT] = current
+                    return@edit
+                }
+                val oldChosen = prefs[KEY_CHOSEN] ?: 0
+                val oldFavorites = parseIntList(prefs[KEY_FAVORITES])
+                val migrated = LocalWorksLogic.migrateThemeReferences(
+                    oldChosen,
+                    oldFavorites,
+                    stored,
+                    current - stored
+                )
+                prefs[KEY_FAVORITES] = json.encodeToString(migrated.favorites)
+                if (oldChosen >= stored) prefs[KEY_CHOSEN] = migrated.chosen
+                prefs[KEY_THEME_COUNT] = current
+            }
+        }
+    }
 
     suspend fun saveTrustedDevice(ref: BondRef?) {
         dataStore.edit { prefs ->
@@ -315,5 +379,6 @@ class LocalWorksRepository internal constructor(
         private val KEY_WORK_NAMES = stringPreferencesKey("workNames")
         private val KEY_INTERVAL = intPreferencesKey("badgeIntervalSeconds")
         private val KEY_TRUSTED_DEVICE = stringPreferencesKey("badgeTrustedDeviceV1")
+        private val KEY_THEME_COUNT = intPreferencesKey("themeCount")
     }
 }

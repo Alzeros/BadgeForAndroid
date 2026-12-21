@@ -322,7 +322,19 @@ class ImageProcessor(context: Context) {
             R.drawable.gojo_08,
             R.drawable.gojo_09,
             R.drawable.gojo_10,
-            R.drawable.gojo_11
+            R.drawable.gojo_11,
+            R.drawable.theme_aurora,
+            R.drawable.theme_neon_sunset,
+            R.drawable.theme_deep_sea,
+            R.drawable.theme_sakura,
+            R.drawable.theme_mint_mist,
+            R.drawable.theme_nebula,
+            R.drawable.theme_amber_dunes,
+            R.drawable.theme_citrus_pop,
+            R.drawable.theme_frost_crystal,
+            R.drawable.theme_ink_red,
+            R.drawable.theme_pixel_galaxy,
+            R.drawable.theme_neon_ribbon
         )
 
         fun computeSampleSize(width: Int, height: Int, maxSide: Int = MAX_DECODE_SIDE): Int {
