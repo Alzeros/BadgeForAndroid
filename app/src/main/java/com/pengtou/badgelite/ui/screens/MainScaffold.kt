@@ -1,0 +1,318 @@
+package com.pengtou.badgelite.ui.screens
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pengtou.badgelite.R
+import com.pengtou.badgelite.ui.BadgeViewModel
+import com.pengtou.badgelite.ui.theme.BadgeColors
+
+private val TAB_LABELS = listOf("首页", "图库", "创作", "碰一碰", "我的")
+private val TAB_ICONS = listOf(
+    R.drawable.ic_home,
+    R.drawable.ic_grid,
+    R.drawable.ic_plus,
+    R.drawable.ic_tap,
+    R.drawable.ic_user
+)
+
+@Composable
+fun MainScaffold(
+    vm: BadgeViewModel,
+    onRequestBleScan: () -> Unit,
+    onRequestBleReconnect: () -> Unit,
+    onPickPhoto: () -> Unit
+) {
+    val state by vm.ui.collectAsStateWithLifecycle()
+    val scrollState = rememberScrollState()
+    val galleryGridState = rememberLazyGridState()
+    val deviceGalleryGridState = rememberLazyGridState()
+
+    val pageKey = listOf(
+        state.castOpen, state.networkPage, state.galleryOpen, state.editSlot,
+        state.deviceOpen, state.settingsOpen, state.editingName, state.detail, state.tab,
+        state.creationMode
+    )
+    LaunchedEffect(pageKey) {
+        scrollState.scrollTo(0)
+        galleryGridState.scrollToItem(0)
+        deviceGalleryGridState.scrollToItem(0)
+    }
+
+    val interceptBack = vm.hasPendingBack()
+
+    BackHandler(enabled = interceptBack) { vm.onBackPress() }
+
+    val galleryGrid = !state.castOpen && !state.networkPage && !state.galleryOpen &&
+        !state.deviceOpen && !state.settingsOpen && state.detail < 0 && state.tab == 1 &&
+        !(state.sending && state.selected.isNotEmpty())
+    val deviceGalleryGrid = !state.castOpen && !state.networkPage &&
+        state.galleryOpen && state.editSlot == 0
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BadgeColors.Bg)
+            .windowInsetsPadding(
+                WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal)
+            )
+            .imePadding()
+    ) {
+        // 顶部栏
+        BadgeTopBar(
+            showMultiSelect = state.tab == 1 && state.detail < 0 && !state.deviceOpen &&
+                !state.sending && !state.castOpen && !state.settingsOpen,
+            selecting = state.selecting,
+            operation = state.operation,
+            vm = vm
+        )
+
+        // 主内容区：图库列表使用懒加载网格，其余页面使用统一样式的滚动列
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            when {
+                galleryGrid -> GalleryGridScreen(
+                    state = state,
+                    vm = vm,
+                    title = TAB_LABELS[1],
+                    gridState = galleryGridState
+                )
+                deviceGalleryGrid -> DeviceGalleryGridScreen(
+                    state = state,
+                    vm = vm,
+                    gridState = deviceGalleryGridState
+                )
+                else -> Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scrollState)
+                        .padding(start = 22.dp, end = 22.dp, top = 12.dp, bottom = 26.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    when {
+                        state.castOpen -> CastPanelScreen(state, vm)
+                        state.networkPage -> DeviceNetworkScreen(state, vm)
+                        state.galleryOpen -> DeviceGalleryEditScreen(state, vm)
+                        state.deviceOpen -> DevicePageScreen(state, vm, onRequestBleScan, onRequestBleReconnect)
+                        state.settingsOpen -> AiSettingsScreen(state, vm)
+                        state.detail >= 0 -> DetailScreen(state, vm)
+                        state.tab == 0 -> HomeScreen(state, vm)
+                        else -> {
+                            Text(
+                                text = TAB_LABELS[state.tab],
+                                color = Color.White,
+                                fontSize = 27.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.align(Alignment.Start)
+                            )
+                            when (state.tab) {
+                                1 -> GallerySendingScreen(state, vm)
+                                2 -> CreationScreen(state, vm, onPickPhoto)
+                                3 -> TapPlaceholderScreen()
+                                else -> MineScreen(state, vm)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 批量发送底部操作条
+        if (state.selecting && !state.sending && !state.deviceOpen && !state.castOpen) {
+            BatchSendBar(
+                batchResult = state.batchResult,
+                selectedCount = state.selected.size,
+                enabled = state.selected.isNotEmpty() && !state.operation,
+                vm = vm
+            )
+        }
+
+        // 底部 5 Tab 栏
+        BadgeBottomBar(selectedTab = state.tab, vm = vm)
+    }
+
+    // 通用确认弹窗
+    state.dialog?.let { dlg ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissDialog() },
+            containerColor = BadgeColors.Panels,
+            titleContentColor = Color.White,
+            textContentColor = BadgeColors.Muted,
+            title = { Text(dlg.title) },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    Text(dlg.message)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { vm.dismissDialog() }) {
+                    Text("取消", color = BadgeColors.Muted)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    vm.dismissDialog()
+                    dlg.onConfirm()
+                }) {
+                    Text(
+                        text = dlg.confirmLabel,
+                        color = if (dlg.destructive) BadgeColors.Danger else BadgeColors.Pink
+                    )
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun BadgeTopBar(
+    showMultiSelect: Boolean,
+    selecting: Boolean,
+    operation: Boolean,
+    vm: BadgeViewModel
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(56.dp)
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Image(
+            painter = painterResource(R.drawable.ic_infinity),
+            contentDescription = null,
+            colorFilter = ColorFilter.tint(BadgeColors.Pink),
+            modifier = Modifier.size(32.dp)
+        )
+        Text(
+            text = "碰个头",
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold,
+            color = BadgeColors.TextTitle
+        )
+        if (showMultiSelect) {
+            Spacer(modifier = Modifier.weight(1f))
+            TextButton(enabled = !operation, onClick = { vm.toggleSelecting() }) {
+                Text(if (selecting) "取消多选" else "多选", color = BadgeColors.Pink)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchSendBar(
+    batchResult: String,
+    selectedCount: Int,
+    enabled: Boolean,
+    vm: BadgeViewModel
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (batchResult.isNotEmpty()) {
+            Text(batchResult, color = BadgeColors.Muted, fontSize = 14.sp)
+        }
+        Button(
+            onClick = { vm.planBatch() },
+            enabled = enabled,
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.PrimaryBtn),
+            modifier = Modifier.fillMaxWidth().height(48.dp)
+        ) {
+            Text(
+                if (selectedCount > 0) "发送到吧唧（$selectedCount 张）"
+                else "请选择要发送的图片"
+            )
+        }
+    }
+}
+
+@Composable
+private fun BadgeBottomBar(
+    selectedTab: Int,
+    vm: BadgeViewModel
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BadgeColors.BarBg)
+            .navigationBarsPadding()
+    ) {
+        TAB_LABELS.forEachIndexed { idx, label ->
+            val active = selectedTab == idx
+            val tint = if (active) BadgeColors.Pink else BadgeColors.Muted
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { vm.goTab(idx) }
+                    .padding(top = 9.dp, bottom = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Image(
+                    painter = painterResource(TAB_ICONS[idx]),
+                    contentDescription = null,
+                    colorFilter = ColorFilter.tint(tint),
+                    modifier = Modifier.size(30.dp)
+                )
+                Text(text = label, fontSize = 13.sp, color = tint)
+                Box(
+                    modifier = Modifier
+                        .width(17.dp)
+                        .height(3.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(if (active) BadgeColors.Pink else Color.Transparent)
+                )
+            }
+        }
+    }
+}

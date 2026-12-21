@@ -1,0 +1,1724 @@
+package com.pengtou.badgelite.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.pengtou.badgelite.BadgeApp
+import com.pengtou.badgelite.data.ai.GenerateResult
+import com.pengtou.badgelite.data.ble.BadgeBleListener
+import com.pengtou.badgelite.data.ble.BadgeBleManager
+import com.pengtou.badgelite.data.cast.WifiCastServer
+import com.pengtou.badgelite.data.storage.LocalWorksLogic
+import com.pengtou.badgelite.protocol.AiProtocol
+import com.pengtou.badgelite.protocol.AiServiceConfig
+import com.pengtou.badgelite.protocol.BadgeDevice
+import com.pengtou.badgelite.protocol.BadgeProtocol
+import com.pengtou.badgelite.protocol.BadgeStatus
+import com.pengtou.badgelite.protocol.JpegValidator
+import com.pengtou.badgelite.protocol.NearbyNetwork
+import com.pengtou.badgelite.protocol.PictureMeta
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.ceil
+import kotlin.math.max
+import kotlin.math.min
+
+class BadgeViewModel(application: Application) : AndroidViewModel(application) {
+    private val container = (application as BadgeApp).container
+    private val worksRepo = container.worksRepo
+    private val imageProcessor = container.imageProcessor
+    private val galleryCache = container.galleryCache
+    private val aiVault = container.aiVault
+    private val aiClient get() = container.aiClient
+
+    private val _ui = MutableStateFlow(BadgeUiState())
+    val ui: StateFlow<BadgeUiState> = _ui.asStateFlow()
+
+    private val _toasts = Channel<String>(Channel.BUFFERED)
+    val toasts: Flow<String> = _toasts.receiveAsFlow()
+
+    // Serializes binding/session state touched by off-main BLE callbacks with the main thread.
+    private val stateLock = Any()
+
+    private var savedUrl: String = AiProtocol.DEFAULT_URL
+    private var savedModel: String = AiProtocol.DEFAULT_MODEL
+    @Volatile private var deviceId: String = ""
+    @Volatile private var lastDevice: String = ""
+    @Volatile private var loadedSlot: Int = -1
+    private val syncGeneration = AtomicInteger(0)
+    private val networkGeneration = AtomicInteger(0)
+    private val cropGeneration = AtomicInteger(0)
+    private var polling: Boolean = false
+    private var pollJob: Job? = null
+    private var stopBatch: Boolean = false
+    private var preparedId: Int = -1
+    private var preparedFrame: ByteArray? = null
+
+    // Favorite toggle reconciliation state; only touched on the main thread.
+    private var favoritesFromDisk: List<Int> = emptyList()
+    private var favoritePending: Int = 0
+    private var favoriteOpSeq: Long = 0L
+    private var networkOpOwner: Long = 0L
+    private var networkOpSeq: Long = 0L
+
+    private var activeCast: WifiCastServer? = null
+    private val castGeneration = AtomicInteger(0)
+    private var castTimeoutJob: Job? = null
+    private var castHintJob: Job? = null
+
+    val ble: BadgeBleManager = BadgeBleManager(
+        context = container.appContext,
+        worksRepo = worksRepo,
+        imageProcessor = imageProcessor,
+        listener = object : BadgeBleListener {
+            override fun onBinding(id: String, name: String) {
+                synchronized(stateLock) {
+                    if (id.isNotEmpty()) deviceId = id
+                    _ui.update { st ->
+                        val resetLast = id.isEmpty() || lastDevice != id
+                        st.copy(
+                            bound = id,
+                            selectedName = if (id.isNotEmpty()) name else st.selectedName,
+                            lastImage = if (resetLast) null else st.lastImage,
+                            lastName = if (resetLast) "" else st.lastName
+                        )
+                    }
+                }
+            }
+
+            override fun onDevices(devices: List<BadgeDevice>) {
+                _ui.update { it.copy(devices = devices) }
+            }
+
+            override fun onState(ready: Boolean, message: String) {
+                if (!ready) {
+                    synchronized(stateLock) {
+                        syncGeneration.incrementAndGet()
+                        networkGeneration.incrementAndGet()
+                        loadedSlot = -1
+                        _ui.update { st ->
+                            st.copy(
+                                connected = false,
+                                bleInfo = message,
+                                status = null,
+                                previews = emptyMap(),
+                                metadata = emptyMap(),
+                                editSlot = 0,
+                                syncMessage = "",
+                                order = emptyList(),
+                                passphrase = "",
+                                networkPage = false
+                            )
+                        }
+                    }
+                } else {
+                    synchronized(stateLock) {
+                        _ui.update { st -> st.copy(connected = true, bleInfo = message) }
+                    }
+                }
+            }
+
+            override fun onStatus(status: BadgeStatus) {
+                synchronized(stateLock) {
+                    _ui.update { it.copy(status = status) }
+                }
+            }
+
+            override fun onProgress(done: Int, total: Int) {
+                _ui.update {
+                    it.copy(
+                        transferBytes = total,
+                        sentPercent = if (total > 0) min(100, (done * 100L / total).toInt()) else 0
+                    )
+                }
+            }
+        }
+    )
+
+    init {
+        viewModelScope.launch {
+            worksRepo.stateFlow.collect { persisted ->
+                favoritesFromDisk = persisted.favorites
+                _ui.update {
+                    it.copy(
+                        current = persisted.chosen,
+                        favorites = if (favoritePending > 0) it.favorites else persisted.favorites,
+                        photos = persisted.photos,
+                        workNames = persisted.workNames,
+                        intervalSeconds = persisted.intervalSeconds
+                    )
+                }
+            }
+        }
+        viewModelScope.launch { ble.initTrusted() }
+        loadAiConfig()
+    }
+
+    fun note(message: String) {
+        _toasts.trySend(message)
+    }
+
+    fun dismissDialog() {
+        _ui.update { it.copy(dialog = null) }
+    }
+
+    fun onForeground() {
+        ble.setForeground(true)
+        if (pollJob == null) {
+            pollJob = viewModelScope.launch {
+                while (isActive) {
+                    delay(2500L)
+                    pollHome()
+                }
+            }
+        }
+    }
+
+    fun onBackground() {
+        pollJob?.cancel()
+        pollJob = null
+        _ui.update { it.copy(passphrase = "") }
+        closeCast()
+        ble.setForeground(false)
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        pollJob?.cancel()
+        castTimeoutJob?.cancel()
+        castTimeoutJob = null
+        castHintJob?.cancel()
+        castHintJob = null
+        castGeneration.incrementAndGet()
+        val server = activeCast
+        activeCast = null
+        if (server != null) {
+            // viewModelScope is already cancelled before onCleared(); stop on an independent
+            // IO coroutine so sockets are still released.
+            CoroutineScope(Dispatchers.IO).launch {
+                try {
+                    server.stop()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        ble.close()
+    }
+
+    fun workName(id: Int): String = LocalWorksLogic.workTitle(id, _ui.value.workNames)
+    fun titleForSlot(slot: Int): String = _ui.value.metadata[slot]?.name?.takeIf { it.isNotEmpty() } ?: "图片 $slot"
+    fun deviceItems(): List<Int> = BadgeProtocol.deviceOrderedItems(_ui.value.status, _ui.value.order)
+
+    fun filteredGalleryIds(): List<Int> {
+        val st = _ui.value
+        val themeCount = LocalWorksLogic.THEME_TITLES.size
+        val base = if (st.filter == 0) LocalWorksLogic.THEME_TITLES.indices.toList() else st.favorites
+        val q = st.query.trim()
+        if (q.isEmpty()) return base
+        return base.filter { id ->
+            (LocalWorksLogic.workTitle(id, st.workNames) + if (id < themeCount) "五条悟" else "").contains(q)
+        }
+    }
+
+    // Keep aligned with the branches handled by onBackPress().
+    fun hasPendingBack(): Boolean {
+        val st = _ui.value
+        return st.dialog != null || st.sending || st.castOpen || st.networkPage ||
+            st.editSlot > 0 || st.galleryOpen || st.deviceOpen || st.selecting ||
+            st.editingName || st.settingsOpen || st.detail >= 0 || st.tab != 0
+    }
+
+    fun onBackPress(): Boolean {
+        val st = _ui.value
+        if (st.dialog != null) { dismissDialog(); return true }
+        if (st.sending) return true
+        if (st.castOpen) { closeCast(); return true }
+        if (st.networkPage) { closeNetworkPage(); return true }
+        if (st.editSlot > 0) { _ui.update { it.copy(editSlot = 0) }; return true }
+        if (st.galleryOpen) {
+            syncGeneration.incrementAndGet()
+            _ui.update { it.copy(galleryOpen = false, replacing = false) }
+            return true
+        }
+        if (st.deviceOpen) { closeDevice(); return true }
+        if (st.selecting) { endSelection(); return true }
+        if (st.editingName) { _ui.update { it.copy(editingName = false) }; return true }
+        if (st.settingsOpen) { if (!st.configuring) closeAiConfig(); return true }
+        if (st.detail >= 0) { _ui.update { it.copy(detail = -1) }; return true }
+        if (st.tab != 0) { goTab(0); return true }
+        return false
+    }
+
+    fun goTab(index: Int) {
+        val st = _ui.value
+        if (st.sending) return
+        if (st.settingsOpen && st.configuring) return
+        closeCast()
+        endSelection()
+        if (st.deviceOpen) closeDevice()
+        closeAiConfig()
+        _ui.update {
+            it.copy(
+                editingName = false,
+                tab = index,
+                detail = -1,
+                query = ""
+            )
+        }
+    }
+
+    // ---------- 首页轮询与切换 ----------
+
+    private suspend fun readOrderInternal() {
+        val gen = syncGeneration.get()
+        val response = ble.extension(BadgeProtocol.CMD_ORDER_GET, BadgeProtocol.ACK_ORDER_GET)
+        val parsed = BadgeProtocol.parseOrder(response)
+        synchronized(stateLock) {
+            if (gen == syncGeneration.get() && _ui.value.connected) {
+                _ui.update { it.copy(order = parsed) }
+            }
+        }
+    }
+
+    private fun commitStatus(status: BadgeStatus, gen: Int = syncGeneration.get()) {
+        synchronized(stateLock) {
+            if (gen == syncGeneration.get() && _ui.value.connected) {
+                _ui.update { it.copy(status = status) }
+            }
+        }
+    }
+
+    private fun homePollValid(gen: Int, dev: String): Boolean {
+        if (gen != syncGeneration.get() || dev != deviceId) return false
+        val st = _ui.value
+        return st.connected && st.tab == 0 && !st.deviceOpen && !st.sending && !st.operation
+    }
+
+    private suspend fun pollHome() {
+        val st = _ui.value
+        if (polling || st.tab != 0 || st.deviceOpen || !st.connected || st.sending || st.operation || ble.isBusy()) return
+        polling = true
+        val gen = syncGeneration.get()
+        val dev = deviceId
+        try {
+            val status = ble.refresh()
+            if (!homePollValid(gen, dev)) return
+            val cur = _ui.value
+            if (cur.order.isEmpty() && status.occupied != "-") {
+                readOrderInternal()
+                if (!homePollValid(gen, dev)) return
+            }
+            if (status.slot < 1 || status.slot == loadedSlot) return
+            val meta = ble.info(status.slot)
+            if (!homePollValid(gen, dev)) return
+            val metaChanged = _ui.value.metadata[status.slot]?.crc != meta.crc
+            val cachedPreview = if (!metaChanged) _ui.value.previews[status.slot] else null
+            val px = cachedPreview ?: galleryCache.load(dev, meta)
+            synchronized(stateLock) {
+                if (!homePollValid(gen, dev) || _ui.value.status?.slot != status.slot) return
+                _ui.update { curState ->
+                    val previews = when {
+                        px != null -> curState.previews + (status.slot to px)
+                        metaChanged -> curState.previews - status.slot
+                        else -> curState.previews
+                    }
+                    val metadata = curState.metadata + (status.slot to meta)
+                    val name = metadata[status.slot]?.name?.takeIf { it.isNotEmpty() }
+                        ?: "图片 ${status.slot}"
+                    curState.copy(
+                        metadata = metadata,
+                        previews = previews,
+                        lastName = name,
+                        lastImage = px
+                    )
+                }
+                loadedSlot = status.slot
+                lastDevice = dev
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // 仅在下个前台周期重试只读轮询
+        } finally {
+            polling = false
+        }
+    }
+
+    fun stepPicture(direction: Int) {
+        val slots = deviceItems()
+        if (slots.size < 2) { note("至少需要两张图片"); return }
+        val currentSlot = _ui.value.status?.slot ?: 0
+        val idx = slots.indexOf(currentSlot).let { if (it < 0) 0 else it }
+        val next = slots[(idx + direction + slots.size) % slots.size]
+        control("S$next")
+    }
+
+    fun toggleHomeCarousel() {
+        val st = _ui.value
+        val cmd = if ((st.status?.carousel ?: 0) > 0) "R0" else "R${st.intervalSeconds}"
+        control(cmd)
+    }
+
+    // ---------- 设备页与 BLE 控制 ----------
+
+    fun openDevice() {
+        _ui.update { it.copy(deviceOpen = true) }
+        if (_ui.value.connected) control("")
+    }
+
+    fun closeDevice() {
+        syncGeneration.incrementAndGet()
+        networkGeneration.incrementAndGet()
+        loadedSlot = -1
+        ble.stopScan()
+        _ui.update {
+            it.copy(
+                passphrase = "",
+                networkPage = false,
+                editSlot = 0,
+                deviceOpen = false,
+                galleryOpen = false,
+                replacing = false
+            )
+        }
+    }
+
+    fun startBleScanAfterPermission() {
+        if (_ui.value.deviceOpen) {
+            _ui.update { it.copy(devices = emptyList()) }
+            ble.scan()
+        }
+    }
+
+    fun onBlePermissionDenied() {
+        _ui.update { it.copy(bleInfo = "请在系统设置中允许蓝牙权限") }
+    }
+
+    fun connectDevice(device: BadgeDevice) {
+        synchronized(stateLock) {
+            deviceId = device.id
+            _ui.update { it.copy(selectedName = device.name.ifEmpty { "吧唧" }) }
+        }
+        ble.connect(device.id)
+    }
+
+    fun requestForgetDevice() {
+        _ui.update {
+            it.copy(
+                dialog = ConfirmDialogState(
+                    title = "停止自动连接？",
+                    message = "本机将忘记吧唧。换手机还需在吧唧上解除绑定，并在系统蓝牙设置中取消配对。",
+                    confirmLabel = "忘记设备",
+                    destructive = true,
+                    onConfirm = { ble.forget() }
+                )
+            )
+        }
+    }
+
+    fun toggleIntervalPicker() {
+        _ui.update { it.copy(intervalOpen = !it.intervalOpen) }
+    }
+
+    fun selectCarouselInterval(seconds: Int) {
+        if (seconds > 0 && deviceItems().size < 2) {
+            note("轮播需要至少两张图片")
+            return
+        }
+        if (seconds > 0) {
+            viewModelScope.launch {
+                try {
+                    worksRepo.setIntervalSeconds(seconds)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    note("设置失败，请重试")
+                }
+            }
+        }
+        _ui.update { it.copy(intervalOpen = false) }
+        control("R$seconds")
+    }
+
+    fun control(cmd: String) {
+        val st = _ui.value
+        if (!st.connected || st.operation || st.sending) return
+        val startTab = st.tab
+        val startDeviceOpen = st.deviceOpen
+        _ui.update { it.copy(operation = true) }
+        viewModelScope.launch {
+            val gen = syncGeneration.get()
+            val pageValid = {
+                gen == syncGeneration.get() && _ui.value.connected &&
+                    _ui.value.tab == startTab && _ui.value.deviceOpen == startDeviceOpen
+            }
+            try {
+                var tries = 0
+                while (polling && tries < 40) { delay(50L); tries++ }
+                if (!pageValid()) return@launch
+                if (ble.isBusy()) { note("正在同步，请稍后重试"); return@launch }
+                if (cmd.isNotEmpty()) {
+                    if (cmd.startsWith("D")) {
+                        val slot = cmd.substring(1).toInt()
+                        val known = _ui.value.metadata[slot]
+                        val live = ble.info(slot)
+                        if (known == null || known.crc != live.crc || _ui.value.editSlot != slot) {
+                            note("图片已变化，请刷新后再操作")
+                            return@launch
+                        }
+                        if (_ui.value.status?.slot == slot) {
+                            val next = deviceItems().firstOrNull { it != slot }
+                            if (next == null) { note("请至少保留一张展示图片"); return@launch }
+                            ble.command("S$next")
+                        }
+                    }
+                    ble.command(cmd)
+                    if (cmd.startsWith("D")) {
+                        val slot = cmd.substring(1).toInt()
+                        invalidatePreview(slot)
+                        _ui.update { it.copy(editSlot = 0, syncMessage = "图片已删除") }
+                    }
+                } else {
+                    val refreshed = ble.refresh()
+                    commitStatus(refreshed, gen)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                if (pageValid()) {
+                    note(e.message ?: "设备没有确认，请重试")
+                }
+            } finally {
+                _ui.update { it.copy(operation = false) }
+            }
+        }
+    }
+
+    fun testSpeed() {
+        val st = _ui.value
+        if (!st.connected || st.sending || st.operation) return
+        _ui.update { it.copy(sending = true, testing = true, sentPercent = 0, speedResult = "") }
+        viewModelScope.launch {
+            val start = System.currentTimeMillis()
+            try {
+                val frame = imageProcessor.prepareFrame(0, _ui.value.photos)
+                val bytes = ble.benchmark(frame)
+                val sec = "%.1f".format(Locale.ROOT, (System.currentTimeMillis() - start) / 1000.0)
+                val kb = "%.1f".format(Locale.ROOT, bytes / 1024.0)
+                _ui.update { it.copy(speedResult = "实测 $kb KB · $sec 秒（不写入槽位）") }
+            } catch (e: Throwable) {
+                _ui.update { it.copy(speedResult = e.message ?: "测速中断") }
+            } finally {
+                _ui.update { it.copy(testing = false, sending = false) }
+            }
+        }
+    }
+
+    // ---------- 设备图库同步、改名、排序、删图 ----------
+
+    fun openDeviceGallery() {
+        _ui.update { it.copy(galleryOpen = true) }
+        syncPictures()
+    }
+
+    fun openSlotEdit(slot: Int) {
+        if (!_ui.value.metadata.containsKey(slot)) {
+            note("请刷新预览后再管理")
+            return
+        }
+        _ui.update {
+            it.copy(
+                slotDraft = it.metadata[slot]?.name?.takeIf { n -> n.isNotEmpty() } ?: "图片 $slot",
+                editSlot = slot
+            )
+        }
+    }
+
+    fun updateSlotDraft(value: String) {
+        _ui.update { it.copy(slotDraft = value.take(24)) }
+    }
+
+    fun closeSlotEditOrGallery() {
+        val st = _ui.value
+        if (st.editSlot > 0) {
+            _ui.update { it.copy(editSlot = 0) }
+            return
+        }
+        syncGeneration.incrementAndGet()
+        if (st.replacing) closeDevice()
+        else _ui.update { it.copy(galleryOpen = false) }
+    }
+
+    private fun invalidatePreview(slot: Int) {
+        _ui.update {
+            it.copy(
+                previews = it.previews - slot,
+                metadata = it.metadata - slot
+            )
+        }
+    }
+
+    private fun putMeta(meta: PictureMeta) {
+        _ui.update { it.copy(metadata = it.metadata + (meta.slot to meta)) }
+    }
+
+    private fun putPreview(slot: Int, bmp: android.graphics.Bitmap) {
+        _ui.update { it.copy(previews = it.previews + (slot to bmp)) }
+    }
+
+    private fun syncSessionValid(token: Int): Boolean {
+        val cur = _ui.value
+        return token == syncGeneration.get() && cur.connected && cur.galleryOpen
+    }
+
+    private fun updateSyncState(token: Int, update: (BadgeUiState) -> BadgeUiState): Boolean {
+        synchronized(stateLock) {
+            if (!syncSessionValid(token)) return false
+            _ui.update(update)
+            return true
+        }
+    }
+
+    fun syncPictures() {
+        val st = _ui.value
+        if (st.operation || st.sending || !st.connected) return
+        val token = syncGeneration.incrementAndGet()
+        _ui.update { it.copy(operation = true) }
+        viewModelScope.launch {
+            try {
+                val refreshed = ble.refresh()
+                commitStatus(refreshed, token)
+                readOrderInternal()
+                val ids = deviceItems()
+                val dev = deviceId
+                val entries = mutableListOf<PictureMeta>()
+                var done = 0
+                var hits = 0
+                if (refreshed.metadata) {
+                    for (id in ids) {
+                        if (!syncSessionValid(token)) return@launch
+                        updateSyncState(token) { it.copy(syncMessage = "核对图片 ${entries.size + 1} / ${ids.size}") }
+                        val m = ble.info(id)
+                        var needPreview = false
+                        val metaCommitted = synchronized(stateLock) {
+                            if (!syncSessionValid(token)) {
+                                false
+                            } else {
+                                _ui.update { state ->
+                                    val crcChanged = state.metadata[id]?.crc != m.crc
+                                    state.copy(
+                                        previews = if (crcChanged) state.previews - id else state.previews,
+                                        metadata = (if (crcChanged) state.metadata - id else state.metadata) + (m.slot to m)
+                                    )
+                                }
+                                needPreview = !_ui.value.previews.containsKey(id)
+                                true
+                            }
+                        }
+                        if (!metaCommitted) return@launch
+                        entries.add(m)
+                        if (needPreview) {
+                            val cached = galleryCache.load(dev, m)
+                            if (cached != null) {
+                                val accepted = synchronized(stateLock) {
+                                    if (!syncSessionValid(token)) {
+                                        false
+                                    } else {
+                                        _ui.update { it.copy(previews = it.previews + (id to cached)) }
+                                        true
+                                    }
+                                }
+                                if (!accepted) {
+                                    if (!cached.isRecycled) cached.recycle()
+                                    return@launch
+                                }
+                            } else if (!syncSessionValid(token)) {
+                                return@launch
+                            }
+                        }
+                        val hasPreview = synchronized(stateLock) {
+                            syncSessionValid(token) && _ui.value.previews.containsKey(id)
+                        }
+                        if (hasPreview) hits++
+                    }
+                    galleryCache.prune(dev, entries)
+                }
+                for (id in ids) {
+                    if (!syncSessionValid(token)) return@launch
+                    val already = synchronized(stateLock) {
+                        syncSessionValid(token) && _ui.value.previews.containsKey(id)
+                    }
+                    if (already) { done++; continue }
+                    updateSyncState(token) { it.copy(syncMessage = "读取中 ${done + 1} / ${ids.size}") }
+                    val bmp = ble.thumbnail(id)
+                    val accepted = synchronized(stateLock) {
+                        if (!syncSessionValid(token)) {
+                            false
+                        } else {
+                            _ui.update { it.copy(previews = it.previews + (id to bmp)) }
+                            true
+                        }
+                    }
+                    if (!accepted) {
+                        if (!bmp.isRecycled) bmp.recycle()
+                        return@launch
+                    }
+                    done++
+                    val meta = synchronized(stateLock) { _ui.value.metadata[id] }
+                    meta?.let { galleryCache.save(dev, it, bmp) }
+                }
+                updateSyncState(token) {
+                    it.copy(syncMessage = "已同步 $done 张 · 复用 $hits 张 · 新读取 ${done - hits} 张")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                if (syncSessionValid(token)) {
+                    updateSyncState(token) { it.copy(syncMessage = e.message ?: "同步中断，可重试") }
+                }
+            } finally {
+                _ui.update {
+                    it.copy(
+                        operation = false,
+                        syncMessage = if (token != syncGeneration.get()) "" else it.syncMessage
+                    )
+                }
+            }
+        }
+    }
+
+    fun readOriginalHd() {
+        val st = _ui.value
+        val slot = st.editSlot
+        val meta = st.metadata[slot] ?: return
+        if (st.operation || !st.connected) return
+        val dev = deviceId
+        val token = syncGeneration.get()
+        _ui.update { it.copy(operation = true, hdProgress = 0) }
+        viewModelScope.launch {
+            val pageValid = {
+                token == syncGeneration.get() && _ui.value.connected &&
+                    _ui.value.deviceOpen && _ui.value.editSlot == slot
+            }
+            try {
+                val bmp = ble.thumbnail(slot, full = true, expectedCrc = meta.crc) { pct ->
+                    _ui.update { it.copy(hdProgress = pct) }
+                }
+                if (token != syncGeneration.get()) { bmp.recycle(); return@launch }
+                putPreview(slot, bmp)
+                galleryCache.save(dev, meta, bmp)
+                if (pageValid()) note("已更新高清预览")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                if (pageValid()) note(e.message ?: "读取失败，已保留原预览")
+            } finally {
+                _ui.update { it.copy(hdProgress = -1, operation = false) }
+            }
+        }
+    }
+
+    fun renameDeviceItem() {
+        val st = _ui.value
+        val meta = st.metadata[st.editSlot] ?: return
+        val name = st.slotDraft.trim()
+        if (st.operation || !st.connected) return
+        if (name.isEmpty() || name.toByteArray(Charsets.UTF_8).size > 72) {
+            note("请输入有效名称，最多 72 字节")
+            return
+        }
+        _ui.update { it.copy(operation = true) }
+        viewModelScope.launch {
+            try {
+                ble.rename(meta, name)
+                if (_ui.value.connected) {
+                    putMeta(meta.copy(name = name))
+                    _ui.update { it.copy(editSlot = 0) }
+                    note("作品名称已更新")
+                }
+            } catch (_: Throwable) {
+                note("改名未确认，请刷新后重试")
+            } finally {
+                _ui.update { it.copy(operation = false) }
+            }
+        }
+    }
+
+    fun moveDeviceItem(slot: Int, dir: Int) {
+        val list = deviceItems().toMutableList()
+        val i = list.indexOf(slot)
+        val j = i + dir
+        if (_ui.value.operation || i < 0 || j !in list.indices) return
+        _ui.update { it.copy(operation = true) }
+        viewModelScope.launch {
+            try {
+                list[i] = list[j]
+                list[j] = slot
+                ble.extension(BadgeProtocol.buildOrderCommand(list), BadgeProtocol.ACK_ORDER_SET)
+                readOrderInternal()
+                note("已更新轮播顺序")
+            } catch (_: Throwable) {
+                note("排序未确认，请刷新图库")
+            } finally {
+                _ui.update { it.copy(operation = false) }
+            }
+        }
+    }
+
+    fun requestDeleteDeviceItem(slot: Int) {
+        if (_ui.value.operation || _ui.value.sending) return
+        if (deviceItems().size <= 1) { note("请至少保留一张展示图片"); return }
+        _ui.update {
+            val slotTitle = it.metadata[slot]?.name?.takeIf { n -> n.isNotEmpty() } ?: "图片 $slot"
+            it.copy(
+                dialog = ConfirmDialogState(
+                    title = "删除「$slotTitle」？",
+                    message = "仅从吧唧删除，手机收藏不受影响。",
+                    confirmLabel = "确认删除",
+                    destructive = true,
+                    onConfirm = { control("D$slot") }
+                )
+            )
+        }
+    }
+
+    // ---------- 吧唧联网页 ----------
+
+    private fun networkActive(gen: Int): Boolean =
+        gen == networkGeneration.get() && _ui.value.networkPage && _ui.value.connected
+
+    private fun beginNetworkOperation(
+        extra: (BadgeUiState) -> BadgeUiState = { it }
+    ): Long {
+        val owner = ++networkOpSeq
+        networkOpOwner = owner
+        _ui.update { extra(it.copy(operation = true)) }
+        return owner
+    }
+
+    private fun endNetworkOperation(owner: Long) {
+        if (networkOpOwner != owner) return
+        networkOpOwner = 0L
+        _ui.update { it.copy(operation = false) }
+    }
+
+    fun openNetworkPage() {
+        val gen = networkGeneration.incrementAndGet()
+        _ui.update {
+            it.copy(
+                ssid = "",
+                passphrase = "",
+                networkInfo = "",
+                nearby = emptyList(),
+                scanHint = "",
+                networkPage = true
+            )
+        }
+        viewModelScope.launch {
+            var tries = 0
+            while (_ui.value.operation && networkActive(gen) && tries < 1200) {
+                delay(50L)
+                tries++
+            }
+            if (!networkActive(gen) || _ui.value.operation) return@launch
+            beginNetworkRefresh(gen, requirePage = true)
+        }
+    }
+
+    fun closeNetworkPage() {
+        networkGeneration.incrementAndGet()
+        _ui.update { it.copy(passphrase = "", networkPage = false) }
+    }
+
+    fun updateSsid(v: String) {
+        _ui.update { it.copy(ssid = v.take(32), passphrase = "") }
+    }
+
+    fun updatePassphrase(v: String) {
+        _ui.update { it.copy(passphrase = v.take(63)) }
+    }
+
+    fun selectNearbyNetwork(ap: NearbyNetwork) {
+        if (!ap.secure) { note("暂不支持开放网络"); return }
+        _ui.update { it.copy(ssid = ap.name, passphrase = "") }
+    }
+
+    private fun beginNetworkRefresh(gen: Int, requirePage: Boolean) {
+        val st = _ui.value
+        if (st.operation || !st.connected || gen != networkGeneration.get()) return
+        if (requirePage && !st.networkPage) return
+        val owner = beginNetworkOperation()
+        viewModelScope.launch {
+            val stillValid = {
+                gen == networkGeneration.get() && _ui.value.connected &&
+                    (!requirePage || _ui.value.networkPage)
+            }
+            try {
+                val resp = ble.extension(BadgeProtocol.CMD_NET_STATUS, BadgeProtocol.ACK_NET_STATUS)
+                if (stillValid()) {
+                    _ui.update { it.copy(networkInfo = BadgeProtocol.parseWifiStatusLine(resp)) }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (stillValid()) {
+                    _ui.update { it.copy(networkInfo = "读取网络状态失败") }
+                }
+            } finally {
+                endNetworkOperation(owner)
+            }
+        }
+    }
+
+    fun refreshNetworkStatus() {
+        val st = _ui.value
+        if (st.operation || !st.connected) return
+        beginNetworkRefresh(networkGeneration.get(), requirePage = st.networkPage)
+    }
+
+    fun scanNetworks() {
+        val st = _ui.value
+        if (st.operation || !st.connected || st.bound.isEmpty() || !st.networkPage) return
+        val gen = networkGeneration.get()
+        val owner = beginNetworkOperation {
+            it.copy(nearby = emptyList(), scanHint = "吧唧正在扫描附近网络…")
+        }
+        viewModelScope.launch {
+            try {
+                val old = ble.extension(BadgeProtocol.CMD_NET_SCAN, BadgeProtocol.ACK_NET_SCAN).split(' ').getOrNull(2).orEmpty()
+                if (!networkActive(gen)) return@launch
+                var current = ""
+                var count = 1
+                val rows = mutableListOf<NearbyNetwork>()
+                var i = 0
+                while (i < count) {
+                    var line = "OK ap busy"
+                    for (attempt in 0 until 15) {
+                        if (line != "OK ap busy") break
+                        if (attempt > 0) delay(500L)
+                        if (!networkActive(gen)) return@launch
+                        line = ble.extension("WL" + "%02d".format(Locale.ROOT, i), BadgeProtocol.ACK_NET_AP)
+                    }
+                    if (!networkActive(gen)) return@launch
+                    val parsed = BadgeProtocol.parseWifiScanLine(line, old, current)
+                    current = parsed.token
+                    count = parsed.count
+                    if (count == 0) break
+                    val net = parsed.network
+                    if (net != null && rows.none { it.name == net.name }) rows.add(net)
+                    i++
+                }
+                if (networkActive(gen)) {
+                    _ui.update {
+                        it.copy(
+                            nearby = rows,
+                            scanHint = "发现 ${rows.size} 个网络 · 选择后需确认才会切换"
+                        )
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (networkActive(gen)) {
+                    _ui.update { it.copy(scanHint = "扫描未完成，请稍后重试") }
+                }
+            } finally {
+                endNetworkOperation(owner)
+            }
+        }
+    }
+
+    fun requestJoinNetwork() {
+        val st = _ui.value
+        if (st.operation || st.ssid.isEmpty() || st.passphrase.isEmpty()) {
+            note("请先选择网络并输入密码")
+            return
+        }
+        _ui.update {
+            it.copy(
+                dialog = ConfirmDialogState(
+                    title = "切换吧唧网络？",
+                    message = "将连接 ${st.ssid}，语音服务可能暂时中断。",
+                    confirmLabel = "确认切换",
+                    onConfirm = { joinNetwork() }
+                )
+            )
+        }
+    }
+
+    private fun joinNetwork() {
+        val st = _ui.value
+        if (!st.connected || st.operation || !st.networkPage || st.bound.isEmpty()) return
+        val cmd = try {
+            BadgeProtocol.buildWifiJoinCommand(st.ssid, st.passphrase)
+        } catch (e: Throwable) {
+            note(e.message ?: "网络名限 1–32 字节，密码限 8–63 字节")
+            return
+        }
+        val gen = networkGeneration.get()
+        val owner = beginNetworkOperation { it.copy(passphrase = "") }
+        viewModelScope.launch {
+            try {
+                ble.extension(cmd, BadgeProtocol.ACK_NET_JOIN)
+                if (networkActive(gen)) {
+                    _ui.update { it.copy(networkInfo = "已提交，请稍后刷新确认联网结果") }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (networkActive(gen)) {
+                    _ui.update { it.copy(networkInfo = "配网未确认，请检查蓝牙连接") }
+                }
+            } finally {
+                endNetworkOperation(owner)
+            }
+        }
+    }
+
+    // ---------- 图库、多选、发送与本地作品管理 ----------
+
+    fun setFilter(filter: Int) {
+        _ui.update { it.copy(filter = filter, query = "") }
+    }
+
+    fun updateQuery(query: String) {
+        _ui.update { it.copy(query = query) }
+    }
+
+    fun toggleSelecting() {
+        if (_ui.value.selecting) endSelection()
+        else _ui.update { it.copy(selecting = true) }
+    }
+
+    fun endSelection() {
+        _ui.update { it.copy(selected = emptyList(), selecting = false, batchResult = "", batchIndex = 0) }
+    }
+
+    fun selectGalleryItem(id: Int) {
+        val st = _ui.value
+        if (st.operation || st.sending) return
+        if (!st.selecting) {
+            _ui.update { it.copy(detail = id) }
+            return
+        }
+        val maxSlots = st.status?.available?.size ?: 24
+        if (id in st.selected) {
+            _ui.update { it.copy(selected = it.selected.filter { n -> n != id }, batchResult = "") }
+        } else if (st.selected.size >= maxSlots) {
+            note("超过设备当前容量")
+        } else {
+            _ui.update { it.copy(selected = it.selected + id, batchResult = "") }
+        }
+    }
+
+    fun closeDetail() {
+        if (!_ui.value.sending) _ui.update { it.copy(detail = -1) }
+    }
+
+    fun openRenameWork() {
+        val id = _ui.value.detail
+        if (id >= LocalWorksLogic.THEME_TITLES.size && !_ui.value.sending) {
+            _ui.update { it.copy(draftName = LocalWorksLogic.workTitle(id, it.workNames), editingName = true) }
+        }
+    }
+
+    fun updateDraftName(v: String) {
+        _ui.update { it.copy(draftName = v.take(24)) }
+    }
+
+    fun cancelRenameWork() {
+        _ui.update { it.copy(editingName = false) }
+    }
+
+    fun saveWorkName() {
+        val st = _ui.value
+        val id = st.detail
+        if (!st.editingName || id < LocalWorksLogic.THEME_TITLES.size || id !in st.favorites) return
+        val trimmed = st.draftName.trim()
+        if (trimmed.isEmpty()) { note("作品名称不能为空"); return }
+        viewModelScope.launch {
+            try {
+                worksRepo.renameWork(id, trimmed)
+                _ui.update { cur ->
+                    if (cur.detail == id && cur.editingName) cur.copy(editingName = false, query = "") else cur
+                }
+                note("名称已更新")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("重命名失败，请重试")
+            }
+        }
+    }
+
+    fun setHomePreview(id: Int) {
+        viewModelScope.launch {
+            try {
+                worksRepo.setChosen(id)
+                if (_ui.value.detail == id) goTab(0)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("设置失败，请重试")
+            }
+        }
+    }
+
+    fun toggleFavoriteTheme(id: Int) {
+        if (id !in LocalWorksLogic.THEME_TITLES.indices) return
+        val op = ++favoriteOpSeq
+        favoritePending++
+        _ui.update { it.copy(favorites = LocalWorksLogic.toggleFavorite(it.favorites, id)) }
+        viewModelScope.launch {
+            try {
+                val updated = worksRepo.toggleFavorite(id)
+                favoritesFromDisk = updated
+                if (op == favoriteOpSeq) {
+                    _ui.update { it.copy(favorites = updated) }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (op == favoriteOpSeq) {
+                    _ui.update { it.copy(favorites = favoritesFromDisk) }
+                }
+                note("收藏失败，请重试")
+            } finally {
+                favoritePending = (favoritePending - 1).coerceAtLeast(0)
+            }
+        }
+    }
+
+    fun requestDeleteWork(id: Int) {
+        if (id < LocalWorksLogic.THEME_TITLES.size || id !in _ui.value.favorites) return
+        val fallback = if (_ui.value.current == id) "首页将恢复默认主题图。" else ""
+        _ui.update {
+            it.copy(
+                dialog = ConfirmDialogState(
+                    title = "删除「${LocalWorksLogic.workTitle(id, it.workNames)}」？",
+                    message = "仅删除收藏中的裁剪作品，不影响相册原图。$fallback",
+                    confirmLabel = "确认删除",
+                    destructive = true,
+                    onConfirm = {
+                        viewModelScope.launch {
+                            try {
+                                val ok = worksRepo.deleteWork(id)
+                                if (ok) {
+                                    if (_ui.value.detail == id) _ui.update { cur -> cur.copy(detail = -1) }
+                                    note("作品已删除")
+                                } else {
+                                    note("删除失败，作品仍在收藏中")
+                                }
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                note("删除失败，作品仍在收藏中")
+                            }
+                        }
+                    }
+                )
+            )
+        }
+    }
+
+    fun chooseSlotAndSend(id: Int) {
+        val st = _ui.value
+        if (st.sending || st.operation) return
+        _ui.update { it.copy(operation = true) }
+        viewModelScope.launch {
+            try {
+                preparedFrame = null
+                preparedId = -1
+                val frame = try {
+                    imageProcessor.prepareFrame(id, _ui.value.photos)
+                } catch (e: Throwable) {
+                    note(e.message ?: "读取图片失败")
+                    return@launch
+                }
+                if (_ui.value.detail != id || _ui.value.deviceOpen) return@launch
+                preparedFrame = frame
+                preparedId = id
+                if (!_ui.value.connected) { openDevice(); return@launch }
+                val gen = syncGeneration.get()
+                val refreshed = ble.refresh()
+                commitStatus(refreshed, gen)
+                if (_ui.value.detail != id || _ui.value.deviceOpen) return@launch
+                val free = refreshed.available.firstOrNull { BadgeProtocol.slotStateLabel(refreshed, it) == "空闲" }
+                if (free != null) {
+                    confirmSendToSlot(id, free)
+                    return@launch
+                }
+                _ui.update { it.copy(replacing = true, galleryOpen = true, deviceOpen = true) }
+            } catch (_: Throwable) {
+                note("读取槽位失败，请重新连接吧唧")
+            } finally {
+                _ui.update { it.copy(operation = false) }
+            }
+        }
+    }
+
+    fun confirmSendToSlot(id: Int, slot: Int) {
+        val isFree = BadgeProtocol.slotStateLabel(_ui.value.status, slot) == "空闲"
+        val tip = if (isFree) "使用空闲位置，不覆盖原图。" else "将覆盖该位置原有图片。"
+        _ui.update {
+            it.copy(
+                dialog = ConfirmDialogState(
+                    title = "发送「${LocalWorksLogic.workTitle(id, it.workNames)}」？",
+                    message = "${it.selectedName} · 位置 $slot\n$tip",
+                    confirmLabel = "确认发送",
+                    onConfirm = {
+                        if (_ui.value.deviceOpen) closeDevice()
+                        sendImage(id, slot)
+                    }
+                )
+            )
+        }
+    }
+
+    private suspend fun saveChosenSafely(id: Int): Boolean = try {
+        worksRepo.setChosen(id)
+        true
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun sendImage(id: Int, slot: Int) {
+        val st = _ui.value
+        if (!st.connected || st.sending || st.operation || st.detail != id) return
+        stopBatch = false
+        _ui.update { it.copy(sentPercent = 0, sending = true, transferBytes = 0) }
+        viewModelScope.launch {
+            val start = System.currentTimeMillis()
+            try {
+                val frame = if (preparedId == id && preparedFrame != null) preparedFrame!!
+                else imageProcessor.prepareFrame(id, _ui.value.photos)
+                preparedFrame = null
+                if (stopBatch) throw IllegalStateException("已停止")
+                invalidatePreview(slot)
+                val crc = ble.upload(slot, frame)
+                rememberUpload(slot, id, crc, frame)
+                val chosenSaved = saveChosenSafely(id)
+                _ui.update { it.copy(sending = false) }
+                goTab(0)
+                val sec = "%.1f".format(Locale.ROOT, (System.currentTimeMillis() - start) / 1000.0)
+                note("吧唧已确认展示 · $sec 秒")
+                if (!chosenSaved) note("本地展示记录保存失败，请重试")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                note(e.message ?: "传输未完成")
+            } finally {
+                stopBatch = false
+                _ui.update { it.copy(sending = false) }
+            }
+        }
+    }
+
+    fun planBatch() {
+        val st = _ui.value
+        if (st.operation || st.sending || st.selected.isEmpty()) return
+        if (!st.connected) { openDevice(); return }
+        _ui.update { it.copy(operation = true) }
+        viewModelScope.launch {
+            try {
+                val gen = syncGeneration.get()
+                val status = ble.refresh()
+                commitStatus(status, gen)
+                val cur = _ui.value
+                if (!cur.selecting || cur.selected.isEmpty() || cur.deviceOpen) return@launch
+                val ids = cur.selected.toList()
+                val plan = BadgeProtocol.planBatchSlots(status, ids)
+                val lines = plan.joinToString("\n") { p ->
+                    "${LocalWorksLogic.workTitle(p.workId, cur.workNames)} → 槽位 ${p.slot}${if (p.isFree) "（空闲）" else "（覆盖）"}"
+                }
+                _ui.update {
+                    it.copy(
+                        dialog = ConfirmDialogState(
+                            title = "发送 ${ids.size} 张到吧唧？",
+                            message = "$lines\n\n按选择顺序发送，最后一张设为展示。",
+                            confirmLabel = "确认发送",
+                            onConfirm = { runBatch(ids, plan.map { p -> p.slot }) }
+                        )
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                note(e.message ?: "读取槽位失败，请重新连接")
+            } finally {
+                _ui.update { it.copy(operation = false) }
+            }
+        }
+    }
+
+    private fun runBatch(ids: List<Int>, slots: List<Int>) {
+        val st = _ui.value
+        if (!st.connected || st.sending || !st.selecting || ids != st.selected) return
+        stopBatch = false
+        _ui.update { it.copy(sending = true, sentPercent = 0, batchIndex = 0, batchResult = "") }
+        viewModelScope.launch {
+            val start = System.currentTimeMillis()
+            var completed = 0
+            var chosenSaveFailed = false
+            try {
+                for (i in ids.indices) {
+                    _ui.update { it.copy(batchIndex = i, sentPercent = 0, transferBytes = 0) }
+                    if (stopBatch) throw IllegalStateException("已停止")
+                    val frame = imageProcessor.prepareFrame(ids[i], _ui.value.photos)
+                    if (stopBatch) throw IllegalStateException("已停止")
+                    invalidatePreview(slots[i])
+                    if (stopBatch) throw IllegalStateException("已停止")
+                    val crc = ble.upload(slots[i], frame)
+                    rememberUpload(slots[i], ids[i], crc, frame)
+                    completed++
+                    if (!saveChosenSafely(ids[i])) chosenSaveFailed = true
+                }
+                val sec = ceil((System.currentTimeMillis() - start) / 1000.0).toInt()
+                val msg = "已发送 $completed 张，用时 $sec 秒"
+                _ui.update { it.copy(batchResult = msg) }
+                note(msg)
+                if (chosenSaveFailed) note("本地展示记录保存失败，请重试")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                _ui.update { it.copy(batchResult = "已完成 $completed/${ids.size} 张。${e.message ?: "传输中断"}") }
+            } finally {
+                stopBatch = false
+                _ui.update {
+                    it.copy(
+                        sending = false,
+                        selected = ids.drop(completed),
+                        batchIndex = 0,
+                        sentPercent = 0
+                    )
+                }
+            }
+        }
+    }
+
+    fun cancelUpload() {
+        stopBatch = true
+        ble.cancel()
+    }
+
+    private suspend fun rememberUpload(slot: Int, id: Int, crc: String, frame: ByteArray) {
+        if (_ui.value.status?.metadata != true || crc.isEmpty()) return
+        val token = syncGeneration.get()
+        val dev = deviceId
+        val meta = PictureMeta(slot = slot, crc = crc, name = workName(id))
+        try {
+            ble.rename(meta, meta.name)
+            if (token == syncGeneration.get()) putMeta(meta)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            note("图片已发送，名称未同步，可在设备图库改名")
+        }
+        try {
+            val bmp = withContext(Dispatchers.Default) {
+                imageProcessor.rgb565LeToBitmap(frame, JpegValidator.EDGE)
+            }
+            if (token == syncGeneration.get()) putPreview(slot, bmp)
+            galleryCache.save(dev, meta, bmp)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            note("图片已发送，预览可稍后重新同步")
+        }
+    }
+
+    // ---------- 万人同频 ----------
+
+    fun startCast(id: Int) {
+        val st = _ui.value
+        if (st.sending || st.operation || st.castPreparing || st.castActive || st.cropBusy) return
+        val gen = castGeneration.incrementAndGet()
+        _ui.update {
+            it.copy(
+                castOpen = true,
+                castPreparing = true,
+                castActive = false,
+                castDone = false,
+                castCount = 0,
+                castImageId = id,
+                castHint = false
+            )
+        }
+        viewModelScope.launch {
+            var stage = 0
+            try {
+                val frame = imageProcessor.prepareFrame(id, _ui.value.photos)
+                if (gen != castGeneration.get()) return@launch
+                stage = 1
+                val jpeg = imageProcessor.encodeBaselineJpeg(frame, 262144) ?: throw IllegalStateException("encode")
+                if (gen != castGeneration.get()) return@launch
+                val crc = JpegValidator.jpegCrc32UInt(jpeg)
+                val server = WifiCastServer(
+                    onCount = { count ->
+                        if (gen == castGeneration.get()) {
+                            _ui.update { it.copy(castCount = count, castHint = false) }
+                        }
+                    },
+                    networkResolver = container.castNetworkResolver
+                )
+                activeCast = server
+                server.start(jpeg, crc)
+                if (gen != castGeneration.get()) { server.stop(); return@launch }
+                _ui.update { it.copy(castPreparing = false, castActive = true) }
+                castHintJob = viewModelScope.launch {
+                    delay(8000L)
+                    if (gen == castGeneration.get() && _ui.value.castActive && _ui.value.castCount == 0) {
+                        _ui.update { it.copy(castHint = true) }
+                    }
+                }
+                castTimeoutJob = viewModelScope.launch {
+                    delay(30000L)
+                    if (gen == castGeneration.get()) stopCast(showResult = true)
+                }
+            } catch (_: Throwable) {
+                if (gen == castGeneration.get()) {
+                    activeCast = null
+                    _ui.update {
+                        it.copy(
+                            castPreparing = false,
+                            castActive = false,
+                            castDone = false,
+                            castOpen = false
+                        )
+                    }
+                    note(if (stage == 0) "同频准备失败，请重试" else "同频暂不可用，请稍后重试")
+                }
+            }
+        }
+    }
+
+    fun stopCast(showResult: Boolean) {
+        val wasRunning = _ui.value.castActive || _ui.value.castPreparing
+        castGeneration.incrementAndGet()
+        castTimeoutJob?.cancel(); castTimeoutJob = null
+        castHintJob?.cancel(); castHintJob = null
+        val server = activeCast
+        activeCast = null
+        if (server != null) viewModelScope.launch { server.stop() }
+        _ui.update {
+            it.copy(
+                castPreparing = false,
+                castActive = false,
+                castHint = false,
+                castDone = if (showResult && it.castOpen && wasRunning) true else it.castDone
+            )
+        }
+    }
+
+    fun closeCast() {
+        stopCast(showResult = false)
+        _ui.update { it.copy(castOpen = false, castDone = false, castCount = 0, castImageId = -1) }
+    }
+
+    // ---------- 相册裁剪 ----------
+
+    fun setCreationMode(mode: Int) {
+        _ui.update { it.copy(creationMode = mode) }
+    }
+
+    fun loadCropFromUri(uri: Uri) {
+        if (_ui.value.cropBusy) return
+        val gen = cropGeneration.incrementAndGet()
+        viewModelScope.launch {
+            var loaded: Bitmap? = null
+            try {
+                val bmp = imageProcessor.decodeUriWithExif(uri)
+                loaded = bmp
+                if (gen != cropGeneration.get()) return@launch
+                val ratio = bmp.width.toFloat() / bmp.height.toFloat()
+                _ui.update {
+                    it.copy(
+                        cropBitmap = bmp,
+                        cropRatio = ratio,
+                        cropZoom = 1f,
+                        cropShiftX = 0f,
+                        cropShiftY = 0f,
+                        whiteEdge = false
+                    )
+                }
+                loaded = null
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (gen == cropGeneration.get()) note("图片加载失败，请重新选图")
+            } finally {
+                loaded?.let { if (!it.isRecycled) it.recycle() }
+            }
+        }
+    }
+
+    fun loadSampleToCrop() {
+        if (_ui.value.cropBusy) return
+        val gen = cropGeneration.incrementAndGet()
+        viewModelScope.launch {
+            var loaded: Bitmap? = null
+            try {
+                val bmp = imageProcessor.decodeThemeBitmap(0)
+                loaded = bmp
+                if (gen != cropGeneration.get()) return@launch
+                val ratio = bmp.width.toFloat() / bmp.height.toFloat()
+                _ui.update {
+                    it.copy(
+                        cropBitmap = bmp,
+                        cropRatio = ratio,
+                        cropZoom = 1f,
+                        cropShiftX = 0f,
+                        cropShiftY = 0f,
+                        whiteEdge = false
+                    )
+                }
+                loaded = null
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (gen == cropGeneration.get()) note("图片加载失败")
+            } finally {
+                loaded?.let { if (!it.isRecycled) it.recycle() }
+            }
+        }
+    }
+
+    fun useGeneratedForCrop() {
+        if (_ui.value.cropBusy) return
+        val bmp = _ui.value.generatedBitmap ?: return
+        cropGeneration.incrementAndGet()
+        val ratio = bmp.width.toFloat() / bmp.height.toFloat()
+        _ui.update {
+            it.copy(
+                cropBitmap = bmp,
+                cropRatio = ratio,
+                cropZoom = 1f,
+                cropShiftX = 0f,
+                cropShiftY = 0f,
+                whiteEdge = false,
+                creationMode = 0
+            )
+        }
+    }
+
+    fun resetCrop() {
+        _ui.update { it.copy(cropZoom = 1f, cropShiftX = 0f, cropShiftY = 0f) }
+    }
+
+    fun moveCrop(newX: Float, newY: Float) {
+        _ui.update { st ->
+            val dx = (st.cropZoom * max(1f, st.cropRatio) - 1f) / 2f
+            val dy = (st.cropZoom * max(1f, 1f / st.cropRatio) - 1f) / 2f
+            st.copy(
+                cropShiftX = max(-dx, min(dx, newX)),
+                cropShiftY = max(-dy, min(dy, newY))
+            )
+        }
+    }
+
+    fun resizeCrop(zoom: Float) {
+        _ui.update { st ->
+            val clamped = zoom.coerceIn(1f, 3f)
+            val factor = clamped / st.cropZoom
+            val dx = (clamped * max(1f, st.cropRatio) - 1f) / 2f
+            val dy = (clamped * max(1f, 1f / st.cropRatio) - 1f) / 2f
+            st.copy(
+                cropZoom = clamped,
+                cropShiftX = max(-dx, min(dx, st.cropShiftX * factor)),
+                cropShiftY = max(-dy, min(dy, st.cropShiftY * factor))
+            )
+        }
+    }
+
+    fun toggleWhiteEdge() {
+        if (!_ui.value.cropBusy) _ui.update { it.copy(whiteEdge = !it.whiteEdge) }
+    }
+
+    fun saveCroppedWork() {
+        val st = _ui.value
+        val src = st.cropBitmap ?: return
+        if (st.cropBusy) return
+        _ui.update { it.copy(cropBusy = true) }
+        viewModelScope.launch {
+            try {
+                val png = imageProcessor.renderCroppedBadgePng(
+                    source = src,
+                    zoom = st.cropZoom,
+                    ratio = st.cropRatio,
+                    shiftX = st.cropShiftX,
+                    shiftY = st.cropShiftY,
+                    whiteEdge = st.whiteEdge
+                )
+                worksRepo.addWorkPng(png)
+                _ui.update { it.copy(filter = 1) }
+                goTab(1)
+                note("已保存到我的收藏")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("保存失败，请重试")
+            } finally {
+                _ui.update { it.copy(cropBusy = false) }
+            }
+        }
+    }
+
+    // ---------- AI 配置与生图 ----------
+
+    private fun loadAiConfig() {
+        _ui.update { it.copy(configuring = true) }
+        viewModelScope.launch {
+            try {
+                val s = aiVault.readService()
+                savedUrl = s?.url ?: AiProtocol.DEFAULT_URL
+                savedModel = s?.model ?: AiProtocol.DEFAULT_MODEL
+                _ui.update { it.copy(configured = s != null, savedUrl = savedUrl) }
+            } catch (_: Throwable) {
+                note("请解锁手机后重新打开应用")
+            } finally {
+                _ui.update { it.copy(configuring = false) }
+            }
+        }
+    }
+
+    fun showAiConfig() {
+        val st = _ui.value
+        if (st.configuring || st.generating) return
+        _ui.update {
+            it.copy(
+                address = savedUrl,
+                model = savedModel,
+                draftKey = "",
+                settingsOpen = true
+            )
+        }
+    }
+
+    fun closeAiConfig() {
+        _ui.update { it.copy(draftKey = "", settingsOpen = false) }
+    }
+
+    fun updateAiAddress(v: String) { _ui.update { it.copy(address = v) } }
+    fun updateAiModel(v: String) { _ui.update { it.copy(model = v.take(160)) } }
+    fun updateAiDraftKey(v: String) { _ui.update { it.copy(draftKey = v) } }
+    fun updateIdea(v: String) { _ui.update { it.copy(idea = v.take(600)) } }
+    fun toggleStyle(index: Int) {
+        _ui.update { it.copy(styleIndex = if (it.styleIndex == index) -1 else index) }
+    }
+
+    fun applyAiConfig() {
+        val st = _ui.value
+        if (st.configuring) return
+        val url = AiProtocol.endpoint(st.address)
+        val model = st.model.trim()
+        if (url.isEmpty()) { note("请填写有效的 HTTPS 地址，不含参数"); return }
+        if (model.isEmpty() || model.any { it.isWhitespace() }) { note("请填写正确的模型名称"); return }
+        _ui.update { it.copy(configuring = true) }
+        viewModelScope.launch {
+            try {
+                var key = st.draftKey.trim()
+                if (key.isEmpty()) {
+                    val prev = aiVault.readService()
+                    if (prev == null || prev.url != url) {
+                        note("首次配置或更换服务地址时请填写密钥")
+                        return@launch
+                    }
+                    key = prev.key
+                }
+                if (!AiProtocol.isValidKey(key)) { note("请检查密钥长度和空格"); return@launch }
+                aiVault.storeService(AiServiceConfig(url = url, model = model, key = key))
+                savedUrl = url
+                savedModel = model
+                _ui.update { it.copy(configured = true, savedUrl = url, feedback = "") }
+                closeAiConfig()
+                note("已安全保存，生成时才会验证密钥")
+            } catch (_: Throwable) {
+                note("安全存储写入失败，请解锁后重试")
+            } finally {
+                _ui.update { it.copy(configuring = false) }
+            }
+        }
+    }
+
+    fun requestClearAiService() {
+        _ui.update {
+            it.copy(
+                dialog = ConfirmDialogState(
+                    title = "清除 AI 服务设置？",
+                    message = "将移除本机保存的密钥、地址和模型，不影响已有作品。",
+                    confirmLabel = "确认清除",
+                    destructive = true,
+                    onConfirm = { clearAiService() }
+                )
+            )
+        }
+    }
+
+    private fun clearAiService() {
+        if (_ui.value.configuring) return
+        _ui.update { it.copy(configuring = true) }
+        viewModelScope.launch {
+            try {
+                aiVault.forgetService()
+                savedUrl = AiProtocol.DEFAULT_URL
+                savedModel = AiProtocol.DEFAULT_MODEL
+                _ui.update { it.copy(configured = false, savedUrl = savedUrl) }
+                closeAiConfig()
+                note("已清除本机 AI 配置")
+            } catch (_: Throwable) {
+                note("未能清除配置")
+            } finally {
+                _ui.update { it.copy(configuring = false) }
+            }
+        }
+    }
+
+    fun generateAiImage() {
+        val st = _ui.value
+        if (st.generating || st.cropBusy || st.configuring) return
+        if (!st.configured) { showAiConfig(); return }
+        if (st.idea.trim().isEmpty()) { _ui.update { it.copy(feedback = "请先描述你想要的画面") }; return }
+        val prompt = AiProtocol.buildPrompt(st.idea, st.styleIndex)
+        _ui.update { it.copy(generating = true, feedback = "正在生成，请稍候…") }
+        viewModelScope.launch {
+            try {
+                val svc = aiVault.readService()
+                if (svc == null || svc.url != savedUrl || AiProtocol.endpoint(svc.url) != svc.url) {
+                    _ui.update { it.copy(feedback = "请重新配置 AI 服务") }
+                    return@launch
+                }
+                when (val res = aiClient.generate(svc, prompt) {
+                    _ui.update { it.copy(feedback = "正在读取图片…") }
+                }) {
+                    is GenerateResult.Success -> _ui.update {
+                        it.copy(generatedBitmap = res.bitmap, feedback = "已生成，点击下方按钮调整构图。")
+                    }
+                    is GenerateResult.Failure -> _ui.update { it.copy(feedback = res.message) }
+                }
+            } catch (_: Throwable) {
+                _ui.update { it.copy(feedback = "网络异常或请求超时，请先核对用量再重试") }
+            } finally {
+                _ui.update { it.copy(generating = false) }
+            }
+        }
+    }
+}

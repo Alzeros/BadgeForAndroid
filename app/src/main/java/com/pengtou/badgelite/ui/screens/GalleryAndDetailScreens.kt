@@ -1,0 +1,273 @@
+package com.pengtou.badgelite.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.pengtou.badgelite.data.storage.LocalWorksLogic
+import com.pengtou.badgelite.ui.BadgeUiState
+import com.pengtou.badgelite.ui.BadgeViewModel
+import com.pengtou.badgelite.ui.theme.BackLinkButton
+import com.pengtou.badgelite.ui.theme.BadgeColors
+import com.pengtou.badgelite.ui.theme.BadgeTextField
+import com.pengtou.badgelite.ui.theme.PrimaryActionButton
+import com.pengtou.badgelite.ui.theme.SegmentedControl
+import com.pengtou.badgelite.ui.theme.SettingRow
+import com.pengtou.badgelite.ui.theme.WorkCircleImage
+import com.pengtou.badgelite.ui.transferInfoText
+
+@Composable
+fun ColumnScope.GallerySendingScreen(state: BadgeUiState, vm: BadgeViewModel) {
+    if (state.selected.isEmpty()) return
+    val activeId = state.selected.getOrElse(state.batchIndex) { state.selected.first() }
+    WorkCircleImage(id = activeId, photos = state.photos, modifier = Modifier.fillMaxWidth(0.6f))
+    Text(
+        text = "第 ${state.batchIndex + 1} / ${state.selected.size} 张 · ${state.sentPercent}%",
+        color = Color.White,
+        fontSize = 16.sp
+    )
+    val total = (state.selected.size * 100f).coerceAtLeast(1f)
+    val progress = ((state.batchIndex * 100 + state.sentPercent) / total).coerceIn(0f, 1f)
+    LinearProgressIndicator(
+        progress = { progress },
+        color = BadgeColors.Pink,
+        trackColor = BadgeColors.Panels,
+        modifier = Modifier.fillMaxWidth()
+    )
+    Text(
+        text = if (state.sentPercent == 100) "等待吧唧确认…" else transferInfoText(state.transferBytes),
+        color = BadgeColors.Muted,
+        fontSize = 14.sp
+    )
+    Button(
+        onClick = { vm.cancelUpload() },
+        colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels, contentColor = BadgeColors.Pink)
+    ) { Text("停止批量发送") }
+}
+
+@Composable
+fun GalleryGridScreen(
+    state: BadgeUiState,
+    vm: BadgeViewModel,
+    title: String,
+    gridState: LazyGridState
+) {
+    val ids = vm.filteredGalleryIds()
+    Column(modifier = Modifier.fillMaxSize()) {
+        // 标题与筛选/搜索固定在顶部，避免搜索框随列表滚出屏幕失焦。
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 22.dp, end = 22.dp, top = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 27.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.fillMaxWidth()
+            )
+            SegmentedControl(
+                labels = listOf("主题图库", "我的收藏"),
+                selectedIndex = state.filter,
+                onSelect = { vm.setFilter(it) }
+            )
+            BadgeTextField(
+                value = state.query,
+                onValueChange = { vm.updateQuery(it) },
+                placeholder = "搜索作品"
+            )
+        }
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            state = gridState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 14.dp, bottom = 26.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            if (ids.isEmpty()) {
+                item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
+                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (state.query.isNotEmpty()) "没有匹配的作品" else "点开一张主题图，收藏到这里",
+                            color = BadgeColors.Muted,
+                            modifier = Modifier.padding(vertical = 30.dp)
+                        )
+                    }
+                }
+            } else {
+                items(items = ids, key = { it }) { id ->
+                    GalleryCard(
+                        id = id,
+                        vm = vm,
+                        photos = state.photos,
+                        selecting = state.selecting,
+                        selectedIndex = if (state.selecting) state.selected.indexOf(id) else -1,
+                        name = vm.workName(id)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GalleryCard(
+    id: Int,
+    vm: BadgeViewModel,
+    photos: List<String>,
+    selecting: Boolean,
+    selectedIndex: Int,
+    name: String
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { vm.selectGalleryItem(id) },
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(modifier = Modifier.fillMaxWidth()) {
+            WorkCircleImage(id = id, photos = photos, modifier = Modifier.fillMaxWidth())
+            if (selecting) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(30.dp)
+                        .clip(CircleShape)
+                        .background(if (selectedIndex >= 0) BadgeColors.PrimaryBtn else BadgeColors.Panels)
+                        .border(1.dp, BadgeColors.Pink, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (selectedIndex >= 0) "${selectedIndex + 1}" else "",
+                        color = Color.White,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        }
+        Text(
+            text = name,
+            color = BadgeColors.TextTitle,
+            fontSize = 14.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
+    val id = state.detail
+    val themeCount = LocalWorksLogic.THEME_TITLES.size
+    if (state.editingName && id >= themeCount) {
+        Text(
+            text = "重命名作品",
+            fontSize = 24.sp,
+            color = Color.White,
+            modifier = Modifier.align(Alignment.Start)
+        )
+        BadgeTextField(
+            value = state.draftName,
+            onValueChange = { vm.updateDraftName(it) },
+            placeholder = "输入作品名称，最多 24 个字符",
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { vm.saveWorkName() })
+        )
+        PrimaryActionButton("保存名称") { vm.saveWorkName() }
+        TextButton(onClick = { vm.cancelRenameWork() }) {
+            Text("取消", color = BadgeColors.Muted)
+        }
+        return
+    }
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        BackLinkButton(label = "‹ 返回图库", enabled = !state.sending) { vm.closeDetail() }
+    }
+    WorkCircleImage(id = id, photos = state.photos, modifier = Modifier.fillMaxWidth(0.82f))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = vm.workName(id),
+            fontSize = 22.sp,
+            color = Color.White,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (id >= themeCount && !state.sending) {
+            TextButton(onClick = { vm.openRenameWork() }) {
+                Text("重命名", color = BadgeColors.Pink)
+            }
+        }
+    }
+    if (state.sending) {
+        LinearProgressIndicator(
+            progress = { (state.sentPercent / 100f).coerceIn(0f, 1f) },
+            color = BadgeColors.Pink,
+            trackColor = BadgeColors.Panels,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+            text = if (state.sentPercent == 100) "等待吧唧确认…" else "${transferInfoText(state.transferBytes)} · ${state.sentPercent}%",
+            color = BadgeColors.Muted
+        )
+        Button(
+            onClick = { vm.cancelUpload() },
+            enabled = state.sentPercent < 100,
+            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels, contentColor = BadgeColors.Pink)
+        ) { Text("取消传输") }
+        Text("请勿断开蓝牙", color = BadgeColors.Muted)
+    } else {
+        PrimaryActionButton("发送到我的吧唧", enabled = !state.operation) { vm.chooseSlotAndSend(id) }
+        PrimaryActionButton("万人同频", enabled = !state.operation) { vm.startCast(id) }
+        SettingRow("设为首页预览", "仅手机", enabled = !state.operation) { vm.setHomePreview(id) }
+        if (id < themeCount) {
+            val isFav = id in state.favorites
+            SettingRow(if (isFav) "取消收藏" else "收藏", "") { vm.toggleFavoriteTheme(id) }
+        } else {
+            TextButton(onClick = { vm.requestDeleteWork(id) }) {
+                Text("删除作品", color = BadgeColors.Pink, fontSize = 16.sp)
+            }
+        }
+    }
+}

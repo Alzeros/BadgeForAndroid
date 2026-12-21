@@ -1,0 +1,111 @@
+package com.pengtou.badgelite.ui
+
+import android.graphics.Bitmap
+import com.pengtou.badgelite.protocol.AiProtocol
+import com.pengtou.badgelite.protocol.BadgeDevice
+import com.pengtou.badgelite.protocol.BadgeStatus
+import com.pengtou.badgelite.protocol.NearbyNetwork
+import com.pengtou.badgelite.protocol.PictureMeta
+
+data class ConfirmDialogState(
+    val title: String,
+    val message: String,
+    val confirmLabel: String,
+    val destructive: Boolean = false,
+    val onConfirm: () -> Unit
+)
+
+data class BadgeUiState(
+    // 持久化本地状态
+    val current: Int = 0,
+    val favorites: List<Int> = emptyList(),
+    val photos: List<String> = emptyList(),
+    val workNames: List<String> = emptyList(),
+    val intervalSeconds: Int = 6,
+
+    // 导航与一级/二级页标志
+    val tab: Int = 0,
+    val detail: Int = -1,
+    val editingName: Boolean = false,
+    val draftName: String = "",
+    val deviceOpen: Boolean = false,
+    val galleryOpen: Boolean = false,
+    val replacing: Boolean = false,
+    val editSlot: Int = 0,
+    val slotDraft: String = "",
+    val networkPage: Boolean = false,
+    val settingsOpen: Boolean = false,
+    val castOpen: Boolean = false,
+
+    // BLE 与设备状态
+    val connected: Boolean = false,
+    val bound: String = "",
+    val selectedName: String = "",
+    val bleInfo: String = "请在吧唧上从顶部下拉，打开蓝牙传图。",
+    val devices: List<BadgeDevice> = emptyList(),
+    val status: BadgeStatus? = null,
+    val order: List<Int> = emptyList(),
+    val previews: Map<Int, Bitmap> = emptyMap(),
+    val metadata: Map<Int, PictureMeta> = emptyMap(),
+    val syncMessage: String = "",
+    val hdProgress: Int = -1,
+    val lastImage: Bitmap? = null,
+    val lastName: String = "",
+    val intervalOpen: Boolean = false,
+
+    // 传输与批量发送
+    val operation: Boolean = false,
+    val sending: Boolean = false,
+    val testing: Boolean = false,
+    val speedResult: String = "",
+    val transferBytes: Int = 0,
+    val sentPercent: Int = 0,
+    val selecting: Boolean = false,
+    val selected: List<Int> = emptyList(),
+    val batchIndex: Int = 0,
+    val batchResult: String = "",
+
+    // 吧唧配网页
+    val ssid: String = "",
+    val passphrase: String = "",
+    val networkInfo: String = "",
+    val nearby: List<NearbyNetwork> = emptyList(),
+    val scanHint: String = "",
+
+    // 万人同频
+    val castPreparing: Boolean = false,
+    val castActive: Boolean = false,
+    val castDone: Boolean = false,
+    val castCount: Int = 0,
+    val castImageId: Int = -1,
+    val castHint: Boolean = false,
+
+    // 图库搜索与筛选
+    val filter: Int = 0,
+    val query: String = "",
+
+    // 创作：相册裁剪与 AI 生图
+    val creationMode: Int = 0,
+    val cropBitmap: Bitmap? = null,
+    val cropZoom: Float = 1f,
+    val cropRatio: Float = 1f,
+    val cropShiftX: Float = 0f,
+    val cropShiftY: Float = 0f,
+    val whiteEdge: Boolean = false,
+    val cropBusy: Boolean = false,
+
+    val configured: Boolean = false,
+    val configuring: Boolean = false,
+    val savedUrl: String = AiProtocol.DEFAULT_URL,
+    val address: String = AiProtocol.DEFAULT_URL,
+    val model: String = AiProtocol.DEFAULT_MODEL,
+    val draftKey: String = "",
+    val styleIndex: Int = -1,
+    val idea: String = "",
+    val generating: Boolean = false,
+    val feedback: String = "",
+    val generatedBitmap: Bitmap? = null,
+
+    // 弹窗
+    val dialog: ConfirmDialogState? = null
+)

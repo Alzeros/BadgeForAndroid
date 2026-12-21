@@ -1,0 +1,367 @@
+package com.pengtou.badgelite.data
+
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import com.pengtou.badgelite.data.image.ImageProcessor
+import com.pengtou.badgelite.data.storage.GalleryCache
+import com.pengtou.badgelite.data.storage.LocalWorksLogic
+import com.pengtou.badgelite.data.storage.LocalWorksRepository
+import com.pengtou.badgelite.protocol.BondRef
+import com.pengtou.badgelite.protocol.PictureMeta
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class StorageLogicTest {
+    @get:Rule
+    val tmp = TemporaryFolder()
+
+    @Test
+    fun galleryCachePrefixSuffixAndPruneOnlyRemovesStaleEntries() {
+        val dir = tmp.newFolder("cache")
+        val cache = GalleryCache(dir)
+        val dev = "AA:BB:CC:DD:EE:FF"
+        val prefix = GalleryCache.prefixOf(dev)
+        assertTrue(prefix.startsWith("badge_preview_v1_"))
+        assertEquals("badge_preview_v1_4142_", GalleryCache.prefixOf("AB"))
+        assertEquals("", GalleryCache.prefixOf(""))
+        assertEquals("", GalleryCache.prefixOf("bad\ndevice"))
+        assertEquals("", GalleryCache.prefixOf("bad\u007fdevice"))
+        assertTrue(GalleryCache.prefixOf("a".repeat(80)).startsWith("badge_preview_v1_"))
+        assertEquals("", GalleryCache.prefixOf("a".repeat(81)))
+        assertTrue(GalleryCache.prefixOf("中".repeat(26) + "ab").startsWith("badge_preview_v1_")) // 80 UTF-8 bytes
+        assertEquals("", GalleryCache.prefixOf("中".repeat(27))) // 81 UTF-8 bytes
+        assertEquals("3_a1b2c3d4.png", GalleryCache.suffixOf(PictureMeta(3, "a1b2c3d4", "ok")))
+        assertEquals("", GalleryCache.suffixOf(PictureMeta(0, "a1b2c3d4", "bad")))
+        assertEquals("", GalleryCache.suffixOf(PictureMeta(25, "a1b2c3d4", "bad")))
+        assertEquals("", GalleryCache.suffixOf(PictureMeta(1, "ZZZZZZZZ", "badcrc")))
+        assertEquals("", GalleryCache.suffixOf(PictureMeta(1, "A1B2C3D4", "uppercase")))
+
+        val keep = File(dir, "${prefix}1_11111111.png").apply { writeBytes(byteArrayOf(1)) }
+        val stale = File(dir, "${prefix}2_22222222.png").apply { writeBytes(byteArrayOf(2)) }
+        val otherDevice = File(dir, "badge_preview_v1_00_2_22222222.png").apply { writeBytes(byteArrayOf(4)) }
+        val userWork = File(dir, "art_1700000000.png").apply { writeBytes(byteArrayOf(3)) }
+        val invalidSuffix = File(dir, "${prefix}25_22222222.png").apply { writeBytes(byteArrayOf(5)) }
+        val tempFile = File(dir, "${prefix}2_22222222.png.1700_1.tmp").apply { writeBytes(byteArrayOf(6)) }
+
+        cache.pruneSync(dev, listOf(PictureMeta(1, "11111111", "kept")))
+        assertTrue(keep.exists())
+        assertFalse(stale.exists())
+        assertTrue(otherDevice.exists())
+        assertTrue(userWork.exists())
+        assertTrue(invalidSuffix.exists())
+        assertTrue(tempFile.exists())
+    }
+
+    @Test
+    fun galleryCachePruneAbortsIfAnyEntryInvalid() {
+        val dir = tmp.newFolder("cache_abort")
+        val cache = GalleryCache(dir)
+        val dev = "AA:BB:CC:DD:EE:FF"
+        val prefix = GalleryCache.prefixOf(dev)
+        val existing = File(dir, "${prefix}1_11111111.png").apply { writeBytes(byteArrayOf(1)) }
+
+        cache.pruneSync(dev, listOf(PictureMeta(0, "11111111", "invalid_slot")))
+        assertTrue(existing.exists())
+    }
+
+    @Test
+    fun galleryCacheSafeRootRejectsRelativeTraversalAndRootPaths() {
+        val dir = tmp.newFolder("cache_safe")
+        val dev = "AA:BB:CC:DD:EE:FF"
+        val prefix = GalleryCache.prefixOf(dev)
+        val existing = File(dir, "${prefix}1_11111111.png").apply { writeBytes(byteArrayOf(1)) }
+
+        // Path containing ".." must be rejected by safeRoot
+        val traversalDir = File(dir, "../${dir.name}")
+        GalleryCache(traversalDir).pruneSync(dev, emptyList())
+        assertTrue(existing.exists())
+
+        // Relative path must be rejected by safeRoot
+        GalleryCache(File("relative_cache_dir")).pruneSync(dev, emptyList())
+
+        // Filesystem root must be rejected by safeRoot
+        val rootPath = dir.toPath().root.toFile()
+        GalleryCache(rootPath).pruneSync(dev, emptyList())
+    }
+
+    @Test
+    fun galleryCachePruneHandlesEmptySnapshotAndMissingDir() {
+        val dir = tmp.newFolder("cache_empty")
+        val cache = GalleryCache(dir)
+        val dev = "AA:BB:CC:DD:EE:FF"
+        val prefix = GalleryCache.prefixOf(dev)
+        val stale = File(dir, "${prefix}24_abcdef01.png").apply { writeBytes(byteArrayOf(1)) }
+        val userWork = File(dir, "art_12345.png").apply { writeBytes(byteArrayOf(2)) }
+
+        cache.pruneSync(dev, emptyList())
+        assertFalse(stale.exists())
+        assertTrue(userWork.exists())
+
+        val missingCache = GalleryCache(File(dir, "does_not_exist"))
+        missingCache.pruneSync(dev, emptyList())
+    }
+
+    @Test
+    fun localWorksLogicPreservesIndexSlotsAndValidatesFilenames() {
+        assertEquals(12, LocalWorksLogic.THEME_TITLES.size)
+        assertTrue(LocalWorksLogic.isValidWorkFilename("art_1700000000123.png"))
+        assertFalse(LocalWorksLogic.isValidWorkFilename("art_.png"))
+        assertFalse(LocalWorksLogic.isValidWorkFilename("../art_1.png"))
+        assertFalse(LocalWorksLogic.isValidWorkFilename("sub/art_1.png"))
+        assertFalse(LocalWorksLogic.isValidWorkFilename("badge_preview_v1_1.png"))
+        assertFalse(LocalWorksLogic.isValidWorkFilename(""))
+        assertFalse(LocalWorksLogic.isValidWorkFilename(null))
+
+        val photos = listOf("art_100.png", "art_200.png")
+        val names = listOf("一", "二")
+        val updatedPhotos = LocalWorksLogic.markDeletedSlot(photos, 12)
+        val updatedNames = LocalWorksLogic.markDeletedSlot(names, 12)
+        assertEquals(listOf("", "art_200.png"), updatedPhotos)
+        assertEquals(listOf("", "二"), updatedNames)
+        assertEquals(photos, LocalWorksLogic.markDeletedSlot(photos, 5))
+        assertEquals(photos, LocalWorksLogic.markDeletedSlot(photos, 99))
+        assertEquals("二", LocalWorksLogic.workTitle(13, updatedNames))
+        assertEquals("我的作品 1", LocalWorksLogic.workTitle(12, updatedNames))
+        assertEquals("我的作品 3", LocalWorksLogic.workTitle(14, updatedNames))
+        assertEquals("术式反转 · 赫", LocalWorksLogic.workTitle(0, updatedNames))
+        assertEquals("五条悟 · 剧场版特写", LocalWorksLogic.workTitle(11, updatedNames))
+    }
+
+    @Test
+    fun localWorksLogicToggleFavoriteAddsRemovesAndRestoresOnDoubleToggle() {
+        assertEquals(listOf(3), LocalWorksLogic.toggleFavorite(emptyList(), 3))
+        assertEquals(listOf(3, 0), LocalWorksLogic.toggleFavorite(listOf(0), 3))
+        assertEquals(listOf(3, 2, 0), LocalWorksLogic.toggleFavorite(listOf(2, 0), 3))
+        assertEquals(listOf(2, 0), LocalWorksLogic.toggleFavorite(listOf(3, 2, 0), 3))
+        assertEquals(listOf(0, 2), LocalWorksLogic.toggleFavorite(listOf(0, 2), 3).let {
+            LocalWorksLogic.toggleFavorite(it, 3)
+        })
+
+        val original = listOf(11, 4, 0)
+        val toggledOn = LocalWorksLogic.toggleFavorite(original, 7)
+        assertEquals(listOf(7, 11, 4, 0), toggledOn)
+        assertEquals(original, LocalWorksLogic.toggleFavorite(toggledOn, 7))
+        assertEquals(
+            toggledOn,
+            LocalWorksLogic.toggleFavorite(LocalWorksLogic.toggleFavorite(toggledOn, 7), 7)
+        )
+
+        // Duplicate legacy entries collapse on toggle instead of multiplying.
+        assertEquals(listOf(3, 2, 1), LocalWorksLogic.toggleFavorite(listOf(2, 1, 2), 3))
+        assertEquals(listOf(1), LocalWorksLogic.toggleFavorite(listOf(2, 1, 2), 2))
+    }
+
+    @Test
+    fun localWorksRepositoryToggleFavoriteIsSerializedAndMatchesDataStore() = runTest {
+        val prefsDir = tmp.newFolder("prefs_toggle")
+        val filesDir = tmp.newFolder("files_toggle")
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(prefsDir, "badge_prefs_toggle.preferences_pb") }
+        )
+        val repo = LocalWorksRepository(dataStore, filesDir)
+
+        assertEquals(listOf(12), repo.toggleFavorite(12))
+        assertEquals(listOf(12), repo.stateFlow.first().favorites)
+        assertEquals(listOf(13, 12), repo.toggleFavorite(13))
+        assertEquals(listOf(12), repo.toggleFavorite(13))
+        assertEquals(listOf(12), repo.stateFlow.first().favorites)
+
+        // Rapid double tap on the same theme ends where it started.
+        repo.setFavorites(emptyList())
+        val toggleOff = async { repo.toggleFavorite(12) }
+        val toggleOnAgain = async { repo.toggleFavorite(12) }
+        toggleOff.await()
+        toggleOnAgain.await()
+        assertEquals(emptyList<Int>(), repo.stateFlow.first().favorites)
+
+        // Concurrent toggles of different themes must both be persisted.
+        val a = async { repo.toggleFavorite(4) }
+        val b = async { repo.toggleFavorite(7) }
+        a.await()
+        b.await()
+        val both = repo.stateFlow.first().favorites
+        assertEquals(2, both.size)
+        assertEquals(setOf(4, 7), both.toSet())
+
+        repo.setFavorites(listOf(9, 8))
+        assertEquals(listOf(9, 8), repo.stateFlow.first().favorites)
+        assertEquals(listOf(8), repo.toggleFavorite(9))
+        assertEquals(listOf(8), repo.stateFlow.first().favorites)
+    }
+
+    @Test
+    fun localWorksRepositoryAddRenameDeleteAndCollisionHandling() = runTest {
+        val prefsDir = tmp.newFolder("prefs_works")
+        val filesDir = tmp.newFolder("files_works")
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(prefsDir, "badge_prefs.preferences_pb") }
+        )
+        val repo = LocalWorksRepository(dataStore, filesDir)
+
+        // Pre-seed filenames around current time to force collision resolution
+        val baseTs = System.currentTimeMillis()
+        val preSeeded = (0L..25L).map { offset ->
+            File(filesDir, "art_${baseTs + offset}.png").apply { writeBytes(byteArrayOf(9)) }
+        }
+
+        val png1 = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 1)
+        val png2 = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 2)
+        val id1 = repo.addWorkPng(png1)
+        val id2 = repo.addWorkPng(png2)
+        assertEquals(12, id1)
+        assertEquals(13, id2)
+
+        val afterAdd = repo.stateFlow.first()
+        assertEquals(2, afterAdd.photos.size)
+        assertEquals(listOf(13, 12), afterAdd.favorites)
+        assertNotEquals(afterAdd.photos[0], afterAdd.photos[1])
+        assertTrue(LocalWorksLogic.isValidWorkFilename(afterAdd.photos[0]))
+        assertTrue(LocalWorksLogic.isValidWorkFilename(afterAdd.photos[1]))
+
+        val file1 = repo.workFile(afterAdd.photos[0])
+        val file2 = repo.workFile(afterAdd.photos[1])
+        assertNotNull(file1)
+        assertNotNull(file2)
+        assertArrayEquals(png1, file1!!.readBytes())
+        assertArrayEquals(png2, file2!!.readBytes())
+        assertTrue(preSeeded.all { it.readBytes().contentEquals(byteArrayOf(9)) })
+        assertNull(repo.workFile("../escape.png"))
+
+        // Rename second work first (verifies padding workNames with "")
+        repo.renameWork(13, "  第二幅作品  ")
+        repo.renameWork(12, "第一幅作品")
+        repo.renameWork(12, "   ") // blank ignored
+        repo.renameWork(0, "不可改主题") // theme ID ignored
+        assertEquals(listOf("第一幅作品", "第二幅作品"), repo.stateFlow.first().workNames)
+
+        // Non-favorite work cannot be deleted
+        repo.setFavorites(listOf(13))
+        assertFalse(repo.deleteWork(12))
+        assertTrue(file1.exists())
+
+        // Restore favorite, set chosen to 12, then delete 12 -> resets chosen to 0 and preserves empty slot
+        repo.setFavorites(listOf(13, 12))
+        repo.setChosen(12)
+        assertTrue(repo.deleteWork(12))
+        assertFalse(file1.exists())
+        assertTrue(file2.exists())
+
+        val afterDelete = repo.stateFlow.first()
+        assertEquals(0, afterDelete.chosen)
+        assertEquals(listOf(13), afterDelete.favorites)
+        assertEquals("", afterDelete.photos[0])
+        assertEquals(afterAdd.photos[1], afterDelete.photos[1])
+        assertEquals(listOf("", "第二幅作品"), afterDelete.workNames)
+        assertFalse(repo.deleteWork(12)) // already deleted
+        assertFalse(repo.deleteWork(0)) // theme ID
+    }
+
+    @Test
+    fun localWorksRepositoryTrustedDeviceValidationAndStateClamping() = runTest {
+        val prefsDir = tmp.newFolder("prefs_clamp")
+        val filesDir = tmp.newFolder("files_clamp")
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(prefsDir, "badge_prefs_clamp.preferences_pb") }
+        )
+        val repo = LocalWorksRepository(dataStore, filesDir)
+
+        // Default state
+        val initial = repo.stateFlow.first()
+        assertEquals(0, initial.chosen)
+        assertEquals(6, initial.intervalSeconds)
+        assertNull(initial.trustedDevice)
+
+        // Trusted device MAC validation
+        val validBond = BondRef("AA:BB:CC:DD:EE:FF", "我的吧唧")
+        repo.saveTrustedDevice(validBond)
+        assertEquals(validBond, repo.readTrustedDevice())
+
+        repo.saveTrustedDevice(BondRef("invalid-mac", "坏设备"))
+        assertNull(repo.readTrustedDevice())
+
+        repo.saveTrustedDevice(validBond)
+        repo.saveTrustedDevice(null)
+        assertNull(repo.readTrustedDevice())
+
+        // Setters clamp invalid values
+        repo.setChosen(-7)
+        repo.setIntervalSeconds(0)
+        assertEquals(0, repo.stateFlow.first().chosen)
+        assertEquals(1, repo.stateFlow.first().intervalSeconds)
+
+        repo.setIntervalSeconds(99999)
+        assertEquals(3600, repo.stateFlow.first().intervalSeconds)
+
+        // Raw out-of-range persisted values are also clamped on read in stateFlow
+        dataStore.edit { prefs ->
+            prefs[intPreferencesKey("chosen")] = -42
+            prefs[intPreferencesKey("badgeIntervalSeconds")] = -5
+        }
+        val clampedLow = repo.stateFlow.first()
+        assertEquals(0, clampedLow.chosen)
+        assertEquals(1, clampedLow.intervalSeconds)
+
+        dataStore.edit { prefs ->
+            prefs[intPreferencesKey("badgeIntervalSeconds")] = 10000
+        }
+        assertEquals(3600, repo.stateFlow.first().intervalSeconds)
+    }
+
+    @Test
+    fun imageProcessorCropBoundsAndSampleSizeMatchHarmonyMath() {
+        assertEquals(12, ImageProcessor.THEME_DRAWABLES.size)
+        assertEquals(1, ImageProcessor.computeSampleSize(0, 100))
+        assertEquals(1, ImageProcessor.computeSampleSize(100, 0))
+        assertEquals(1, ImageProcessor.computeSampleSize(-50, -50))
+        assertEquals(1, ImageProcessor.computeSampleSize(100, 100, 0))
+        assertEquals(1, ImageProcessor.computeSampleSize(1024, 1024))
+        assertEquals(1, ImageProcessor.computeSampleSize(2048, 1500))
+        assertEquals(2, ImageProcessor.computeSampleSize(2049, 1500))
+        assertEquals(2, ImageProcessor.computeSampleSize(4096, 2048))
+        assertEquals(4, ImageProcessor.computeSampleSize(4097, 2048))
+        assertEquals(4, ImageProcessor.computeSampleSize(5000, 3000))
+
+        // 2:1 landscape image at zoom=1, max rightward shift dx = (1*2 - 1)/2 = 0.5 -> left edge flush at 0
+        val bounds = ImageProcessor.computeCropBounds(466f, zoom = 1f, ratio = 2f, shiftX = 0.5f, shiftY = 0f)
+        assertEquals(0f, bounds.left, 0.01f)
+        assertEquals(932f, bounds.right, 0.01f)
+        assertEquals(0f, bounds.top, 0.01f)
+        assertEquals(466f, bounds.bottom, 0.01f)
+
+        // 1:2 portrait image at zoom=2, centered -> drawW = 932, drawH = 1864
+        val portrait = ImageProcessor.computeCropBounds(466f, zoom = 2f, ratio = 0.5f, shiftX = 0f, shiftY = 0f)
+        assertEquals(-233f, portrait.left, 0.01f)
+        assertEquals(699f, portrait.right, 0.01f)
+        assertEquals(-699f, portrait.top, 0.01f)
+        assertEquals(1165f, portrait.bottom, 0.01f)
+
+        // NaN / non-positive inputs safely fall back to identity crop
+        val fallback = ImageProcessor.computeCropBounds(
+            466f,
+            zoom = Float.NaN,
+            ratio = Float.NaN,
+            shiftX = Float.NaN,
+            shiftY = Float.POSITIVE_INFINITY
+        )
+        assertEquals(0f, fallback.left, 0.01f)
+        assertEquals(466f, fallback.right, 0.01f)
+        assertEquals(0f, fallback.top, 0.01f)
+        assertEquals(466f, fallback.bottom, 0.01f)
+    }
+}

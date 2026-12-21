@@ -1,0 +1,48 @@
+package com.pengtou.badgelite.ui
+
+import com.pengtou.badgelite.protocol.JpegValidator
+import java.util.Locale
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class UiFormatTest {
+    @Test
+    fun transferInfoTextZeroOrNegativeIsPreparing() {
+        assertEquals("准备图片中…", transferInfoText(0))
+        assertEquals("准备图片中…", transferInfoText(-1))
+    }
+
+    @Test
+    fun transferInfoTextFullFrameIsOriginal() {
+        assertEquals("原图 · 424.1 KB", transferInfoText(JpegValidator.FRAME_BYTES))
+        assertEquals("原图 · 424.1 KB", transferInfoText(434312))
+    }
+
+    @Test
+    fun transferInfoTextOtherSizeIsJpeg() {
+        assertEquals("JPEG · 64.0 KB", transferInfoText(65516))
+        assertEquals("JPEG · 1.0 KB", transferInfoText(1024))
+    }
+
+    @Test
+    fun transferInfoTextUsesRootLocaleDecimalPoint() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals("JPEG · 64.0 KB", transferInfoText(65516))
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun intervalLabelBoundaries() {
+        assertEquals("关闭", intervalLabel(0))
+        assertEquals("5 秒", intervalLabel(5))
+        assertEquals("1 分钟", intervalLabel(60))
+        assertEquals("2 分钟", intervalLabel(120))
+        assertEquals("5 分钟", intervalLabel(300))
+        assertEquals("59 秒", intervalLabel(59))
+        assertEquals("6 秒", intervalLabel(6))
+    }
+}
