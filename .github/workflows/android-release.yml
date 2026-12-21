@@ -157,7 +157,7 @@ jobs:
           fi
           NOTES="$(mktemp)"
           {
-            echo "## 碰个头 Android v${VERSION_NAME}"
+            echo "## BadgeForAndroid v${VERSION_NAME}"
             echo
             echo "- 版本：\`v${VERSION_NAME}\`（versionCode ${VERSION_CODE}）"
             echo "- 构建提交：\`${GITHUB_SHA:0:7}\`"
@@ -179,6 +179,6 @@ jobs:
           } > "$NOTES"
           gh release create "$TAG" "$APK_PATH" "$APK_PATH.sha256" \
             --target "$GITHUB_SHA" \
-            --title "碰个头 v${VERSION_NAME}" \
+            --title "BadgeForAndroid v${VERSION_NAME}" \
             --notes-file "$NOTES" \
             --latest

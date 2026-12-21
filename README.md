@@ -1,4 +1,4 @@
-# 碰个头（BadgeForAndroid）
+# BadgeForAndroid
 
 「电子吧唧」配套 Android 应用，由鸿蒙版「碰个头」1:1 移植，使用 Kotlin + Jetpack Compose 实现。
 
