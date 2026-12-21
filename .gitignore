@@ -9,5 +9,7 @@ local.properties
 *.keystore
 *.apk
 *.aab
+keystore.properties
 .cxx/
 captures/
+dist/

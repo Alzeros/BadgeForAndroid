@@ -15,6 +15,24 @@ val appVersionName: String = versionProps.getProperty("VERSION_NAME")?.trim()
 val appVersionCode: Int = versionProps.getProperty("VERSION_CODE")?.trim()?.toIntOrNull()
     ?: error("version.properties 缺少合法的 VERSION_CODE")
 
+// 正式签名：优先读取环境变量（CI 用 GitHub Secrets 注入），其次读取仓库根目录的 keystore.properties（本地发布用，不入库）
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+    if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
+}
+fun signingValue(envKey: String, propKey: String): String? =
+    System.getenv(envKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: keystoreProps.getProperty(propKey)?.trim()?.takeIf { it.isNotEmpty() }
+
+val releaseStoreFile: String? = signingValue("RELEASE_KEYSTORE_PATH", "storeFile")
+val releaseStorePassword: String? = signingValue("RELEASE_KEYSTORE_PASSWORD", "storePassword")
+val releaseKeyAlias: String? = signingValue("RELEASE_KEY_ALIAS", "keyAlias")
+val releaseKeyPassword: String? = signingValue("RELEASE_KEY_PASSWORD", "keyPassword")
+val hasReleaseSigning = listOf(releaseStoreFile, releaseStorePassword, releaseKeyAlias, releaseKeyPassword)
+    .all { !it.isNullOrEmpty() }
+val releaseStoreFileObj: File = releaseStoreFile?.let { rootProject.file(it) }
+    ?: rootProject.file("release.jks")
+
 android {
     namespace = "com.pengtou.badgelite"
     compileSdk {
@@ -32,6 +50,17 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFileObj
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -40,6 +69,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
