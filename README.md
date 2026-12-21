@@ -45,8 +45,7 @@ VERSION_CODE=1
 
 CI 位于 `.github/workflows/`：
 
-- `android-ci.yml`：推送到 `main` 或提交 PR 时自动运行单元测试并构建 Debug 包。
-- `android-release.yml`：推送 `v*` 标签（或手动触发）时自动运行单元测试、构建正式签名 Release 包、上传产物，并创建 GitHub Release 附带 APK 与 SHA-256 校验文件。
+- `android-release.yml`：推送 `v*` 标签（或手动触发）时自动运行单元测试、构建正式签名 Release 包、上传产物，并创建 GitHub Release 附带 APK 与 SHA-256 校验文件。常规推送 `main` 不触发构建；需要只验证不发布时，可在 Actions 页面手动触发 `Android Release` 并将 `release_tag` 留空。
 
 ### 一次性准备：签名密钥
 
