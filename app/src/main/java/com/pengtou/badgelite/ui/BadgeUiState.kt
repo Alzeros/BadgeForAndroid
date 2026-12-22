@@ -107,11 +107,17 @@ data class BadgeUiState(
     val cropBusy: Boolean = false,
 
     val configured: Boolean = false,
+    /** true 表示当前用的是随包预置的生图服务，本机没有用户自己保存的配置。 */
+    val presetOnly: Boolean = false,
     val configuring: Boolean = false,
     val savedUrl: String = AiProtocol.DEFAULT_URL,
     val address: String = AiProtocol.DEFAULT_URL,
     val model: String = AiProtocol.DEFAULT_MODEL,
     val draftKey: String = "",
+    /** 用户保存过的生图模型列表，创作页可在其中切换。 */
+    val aiModels: List<String> = emptyList(),
+    /** 创作页当前选中的生图模型；为空时回退到配置里保存的模型。 */
+    val activeModel: String = "",
     val fetchingModels: Boolean = false,
     val availableModels: List<String> = emptyList(),
     val modelsHint: String = "",

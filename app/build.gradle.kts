@@ -33,6 +33,35 @@ val hasReleaseSigning = listOf(releaseStoreFile, releaseStorePassword, releaseKe
 val releaseStoreFileObj: File = releaseStoreFile?.let { rootProject.file(it) }
     ?: rootProject.file("release.jks")
 
+// 预置 AI 生图服务：测试者无需自行填写即可直接生图。
+// 地址与模型名是公开信息，可随包发布；密钥只从环境变量（CI 用 GitHub Secrets 注入）
+// 或仓库外的 ai.properties（本地打包用，不入库）读取，绝不写进源码。
+val aiPropsFile = rootProject.file("ai.properties")
+val aiProps = Properties().apply {
+    if (aiPropsFile.exists()) aiPropsFile.inputStream().use { load(it) }
+}
+fun aiValue(envKey: String, propKey: String, default: String): String =
+    System.getenv(envKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: aiProps.getProperty(propKey)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: default
+
+val aiPresetUrl = aiValue("BADGE_AI_PRESET_URL", "url", "https://api.vtry.de/v1/images/generations")
+val aiPresetModel = aiValue("BADGE_AI_PRESET_MODEL", "model", "ImageModel")
+val aiPresetKey = aiValue("BADGE_AI_PRESET_KEY", "key", "")
+
+fun buildConfigString(value: String): String =
+    "\"" + value
+        .replace("\\", "\\\\")
+        .replace("\"", "\\\"")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r") + "\""
+
+if (aiPresetKey.isEmpty()) {
+    logger.warn("[BadgeForAndroid] 未注入 BADGE_AI_PRESET_KEY：本次构建的安装包不会内置生图服务，测试者需自行配置。")
+} else {
+    logger.lifecycle("[BadgeForAndroid] 已注入预置生图服务：$aiPresetUrl（模型 $aiPresetModel）")
+}
+
 android {
     namespace = "com.pengtou.badgelite"
     compileSdk {
@@ -48,6 +77,10 @@ android {
         versionCode = appVersionCode
         versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        buildConfigField("String", "AI_PRESET_URL", buildConfigString(aiPresetUrl))
+        buildConfigField("String", "AI_PRESET_MODEL", buildConfigString(aiPresetModel))
+        buildConfigField("String", "AI_PRESET_KEY", buildConfigString(aiPresetKey))
     }
 
     signingConfigs {

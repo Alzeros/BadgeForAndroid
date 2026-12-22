@@ -9,13 +9,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -36,6 +33,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
@@ -48,7 +47,11 @@ import com.pengtou.badgelite.ui.theme.WorkCircleImage
 import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 
 @Composable
-fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
+fun ColumnScope.HomeScreen(
+    state: BadgeUiState,
+    vm: BadgeViewModel,
+    maxHeight: Dp = Dp.Unspecified
+) {
     val themeCount = LocalWorksLogic.THEME_TITLES.size
     val subtitle = when {
         state.connected -> {
@@ -64,7 +67,9 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
         text = subtitle,
         fontSize = 14.sp,
         color = BadgeColors.Muted,
-        modifier = Modifier.padding(top = 12.dp)
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.align(Alignment.Start)
     )
 
     val ringColors = BadgeColors.RingGradient
@@ -82,12 +87,17 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
 
     val showingLocalPreview = !state.connected && !(state.bound.isNotEmpty() && state.lastImage != null)
 
-    Spacer(modifier = Modifier.height(6.dp))
+    // 页头由 MainScaffold 统一渲染，这里只算本页面自身占用的固定高度
+    // （副标题 + 模式标签 + 标题 + 按钮 + 设备行 + 间距），剩余空间全部留给圆形徽章。
+    val chrome = if (state.connected) 268.dp else 218.dp
+    val badgeSize = remember(maxHeight, chrome) {
+        if (maxHeight == Dp.Unspecified) 300.dp
+        else (maxHeight - chrome).coerceIn(140.dp, 320.dp)
+    }
+
     Box(
         modifier = Modifier
-            .fillMaxWidth(0.91f)
-            .widthIn(max = 338.dp)
-            .aspectRatio(1f)
+            .size(badgeSize)
             .shadow(
                 elevation = 16.dp,
                 shape = CircleShape,
@@ -147,7 +157,6 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
             else -> WorkCircleImage(id = state.current, photos = state.photos, modifier = innerModifier)
         }
     }
-    Spacer(modifier = Modifier.height(6.dp))
 
     val modeLabel = when {
         state.connected -> "正在展示"
@@ -160,7 +169,14 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
         else -> LocalWorksLogic.workTitle(state.current, state.workNames)
     }
     Text(text = modeLabel, color = BadgeColors.Muted, fontSize = 13.sp)
-    Text(text = mainTitle, color = BadgeColors.TextPrimary, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+    Text(
+        text = mainTitle,
+        color = BadgeColors.TextPrimary,
+        fontSize = 22.sp,
+        fontWeight = FontWeight.Bold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis
+    )
 
     if (state.connected) {
         val canStep = !state.operation && !state.sending && vm.deviceItems().size > 1
@@ -209,9 +225,9 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
         }
     }
 
-    PrimaryActionButton("换一张") {
+    PrimaryActionButton("换一张", height = 48.dp) {
         vm.setFilter(0)
         vm.goTab(1)
     }
-    SettingRow("我的吧唧", if (state.connected) "已连接" else "未连接") { vm.openDevice() }
+    SettingRow("我的吧唧", if (state.connected) "已连接" else "未连接", height = 52.dp) { vm.openDevice() }
 }

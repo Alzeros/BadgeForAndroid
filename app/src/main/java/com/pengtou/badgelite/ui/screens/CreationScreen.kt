@@ -14,19 +14,25 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -74,6 +80,7 @@ import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.BadgeTextField
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SegmentedControl
+import com.pengtou.badgelite.ui.theme.insetBorder
 import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 import kotlin.math.max
 
@@ -378,9 +385,11 @@ fun ColumnScope.CreationScreen(
         }
     } else {
         var paramsExpanded by rememberSaveable { mutableStateOf(false) }
+        var modelPickerOpen by rememberSaveable { mutableStateOf(false) }
         val options = state.aiOptions
+        val activeModel = state.activeModel.ifBlank { state.model }.ifBlank { AiProtocol.DEFAULT_MODEL }
 
-        // 当前模型快捷状态栏
+        // 模型选择栏：点击切换模型；右侧齿轮直达 AI 服务设置
         val barShape = RoundedCornerShape(12.dp)
         Row(
             modifier = Modifier
@@ -388,29 +397,69 @@ fun ColumnScope.CreationScreen(
                 .clip(barShape)
                 .background(BadgeColors.Panels)
                 .border(1.dp, BadgeColors.PanelBorder, barShape)
-                .clickable(enabled = !state.generating && !state.configuring) { vm.showAiConfig() }
-                .padding(horizontal = 14.dp, vertical = 11.dp),
+                .padding(horizontal = 14.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = if (state.configured) "当前模型" else "AI 服务",
+                text = "模型",
                 fontSize = 13.sp,
                 color = BadgeColors.Muted
             )
-            Text(
-                text = if (state.configured) state.model.ifBlank { AiProtocol.DEFAULT_MODEL } else "未配置，点击设置",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (state.configured) BadgeColors.TextPrimary else BadgeColors.Pink,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = if (state.configured) "设置 ›" else "去配置 ›",
-                fontSize = 13.sp,
-                color = BadgeColors.Pink
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = !state.generating && !state.configuring) {
+                        if (state.configured) modelPickerOpen = true else vm.showAiConfig()
+                    }
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = if (state.configured) activeModel else "未配置，点击设置",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (state.configured) BadgeColors.TextPrimary else BadgeColors.Pink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (state.configured) {
+                    Text(
+                        text = if (state.aiModels.size > 1) "切换（${state.aiModels.size}）" else "切换",
+                        fontSize = 12.sp,
+                        color = BadgeColors.Pink,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            }
+            TextButton(
+                enabled = !state.generating && !state.configuring,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                onClick = { vm.showAiConfig() }
+            ) {
+                Text("设置", fontSize = 12.sp, color = BadgeColors.Muted, maxLines = 1, softWrap = false)
+            }
+        }
+
+        if (modelPickerOpen && state.configured) {
+            AiModelSelectDialog(
+                models = state.aiModels,
+                activeModel = activeModel,
+                onSelect = {
+                    vm.selectActiveModel(it)
+                    modelPickerOpen = false
+                },
+                onAdd = { vm.addAiModel(it) },
+                onRemove = { vm.removeAiModel(it) },
+                onOpenSettings = {
+                    modelPickerOpen = false
+                    vm.showAiConfig()
+                },
+                onDismiss = { modelPickerOpen = false }
             )
         }
 
@@ -567,10 +616,10 @@ private fun AiGenerateParamsCard(
         }
 
         if (expanded) {
-            // 分辨率（2 行 × 3 列）
+            // 分辨率（2 行 × 2 列，吧唧固定方形输出，只提供方形尺寸）
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("分辨率", fontSize = 12.sp, color = BadgeColors.Muted)
-                val sizeRows = AiImageSize.entries.chunked(3)
+                val sizeRows = AiImageSize.entries.chunked(2)
                 sizeRows.forEach { rowItems ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -657,6 +706,125 @@ private fun AiGenerateParamsCard(
             )
         }
     }
+}
+
+@Composable
+private fun AiModelSelectDialog(
+    models: List<String>,
+    activeModel: String,
+    onSelect: (String) -> Unit,
+    onAdd: (String) -> Unit,
+    onRemove: (String) -> Unit,
+    onOpenSettings: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var newModel by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BadgeColors.Panels,
+        titleContentColor = BadgeColors.TextPrimary,
+        textContentColor = BadgeColors.TextMain,
+        title = {
+            Text("选择生图模型", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    BadgeTextField(
+                        value = newModel,
+                        onValueChange = { newModel = it },
+                        placeholder = "添加模型名称",
+                        modifier = Modifier.weight(1f),
+                        inset = true
+                    )
+                    Button(
+                        onClick = {
+                            val trimmed = newModel.trim()
+                            if (trimmed.isNotEmpty()) {
+                                onAdd(trimmed)
+                                newModel = ""
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = insetBorder(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = BadgeColors.InsetSurface,
+                            contentColor = BadgeColors.Pink
+                        ),
+                        modifier = Modifier.height(40.dp)
+                    ) {
+                        Text("添加", fontSize = 13.sp, maxLines = 1, softWrap = false)
+                    }
+                }
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 240.dp)
+                ) {
+                    items(models, key = { it }) { modelId ->
+                        val active = modelId == activeModel
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onSelect(modelId) }
+                                .padding(vertical = 10.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = if (active) "●" else "○",
+                                fontSize = 13.sp,
+                                color = if (active) BadgeColors.Pink else BadgeColors.Muted
+                            )
+                            Text(
+                                text = modelId,
+                                fontSize = 14.sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (active) BadgeColors.Pink else BadgeColors.TextMain,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (AiProtocol.isLikelyImageModel(modelId)) {
+                                Text("生图", fontSize = 11.sp, color = BadgeColors.Pink)
+                            }
+                            if (models.size > 1) {
+                                TextButton(
+                                    onClick = { onRemove(modelId) },
+                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                                ) {
+                                    Text("删除", fontSize = 12.sp, color = BadgeColors.Muted)
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = BadgeColors.InsetBorder.copy(alpha = 0.5f))
+                    }
+                }
+
+                TextButton(
+                    onClick = onOpenSettings,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                ) {
+                    Text("去 AI 服务设置 ›", fontSize = 13.sp, color = BadgeColors.Pink)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = BadgeColors.Muted)
+            }
+        }
+    )
 }
 
 @Composable

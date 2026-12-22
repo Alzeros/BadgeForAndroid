@@ -9,12 +9,14 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
@@ -282,6 +284,8 @@ fun BadgeTheme(
 fun PrimaryActionButton(
     label: String,
     enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    height: androidx.compose.ui.unit.Dp = 52.dp,
     onClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(15.dp)
@@ -306,9 +310,9 @@ fun PrimaryActionButton(
             disabledContainerColor = Color.Transparent,
             disabledContentColor = Color.White.copy(alpha = 0.65f)
         ),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .height(52.dp)
+            .height(height)
             .then(
                 if (enabled && shadowColor != Color.Transparent) {
                     Modifier.shadow(
@@ -324,7 +328,7 @@ fun PrimaryActionButton(
             .clip(shape)
             .background(brush)
     ) {
-        Text(text = label, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+        Text(text = label, fontSize = 16.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
     }
 }
 
@@ -337,12 +341,15 @@ fun BackLinkButton(
     TextButton(
         onClick = onClick,
         enabled = enabled,
-        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+        modifier = Modifier.heightIn(min = 36.dp)
     ) {
         Text(
             text = label,
             color = BadgeColors.Pink.copy(alpha = if (enabled) 1f else 0.4f),
-            fontSize = 16.sp
+            fontSize = 16.sp,
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -352,13 +359,14 @@ fun SettingRow(
     label: String,
     value: String,
     enabled: Boolean = true,
+    height: androidx.compose.ui.unit.Dp = 60.dp,
     onClick: () -> Unit
 ) {
     val shape = RoundedCornerShape(14.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(60.dp)
+            .height(height)
             .alpha(if (enabled) 1f else 0.5f)
             .clip(shape)
             .background(BadgeColors.Panels)
@@ -380,6 +388,49 @@ fun SettingRow(
         Text(
             text = if (value.isEmpty()) "›" else "$value  ›",
             fontSize = 14.sp,
+            color = BadgeColors.Muted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/**
+ * 双列操作磁贴：用于把多条设置项压进两行，避免整页需要滚动。
+ * 标题在上、当前状态在下，危险操作以警示色标注。
+ */
+@Composable
+fun SettingTile(
+    label: String,
+    value: String,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(13.dp)
+    Column(
+        modifier = modifier
+            .height(58.dp)
+            .alpha(if (enabled) 1f else 0.5f)
+            .clip(shape)
+            .background(BadgeColors.Panels)
+            .border(1.dp, BadgeColors.PanelBorder, shape)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 13.dp),
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (danger) BadgeColors.Danger else BadgeColors.TextMain,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = value,
+            fontSize = 12.sp,
             color = BadgeColors.Muted,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis

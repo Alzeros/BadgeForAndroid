@@ -14,13 +14,15 @@ data class AiServiceConfig(
     override fun toString(): String = "AiServiceConfig(url=$url, model=$model, key=***)"
 }
 
+/**
+ * 生图分辨率。吧唧固定输出 466×466 的圆形图，因此只保留方形分辨率，
+ * 竖版 / 横版等非方形尺寸一律不提供。
+ */
 enum class AiImageSize(val apiValue: String, val label: String, val shortLabel: String) {
-    S1024("1024x1024", "1024 × 1024（标准）", "1024×1024"),
     S512("512x512", "512 × 512（省流）", "512×512"),
+    S1024("1024x1024", "1024 × 1024（标准）", "1024×1024"),
     S1536("1536x1536", "1536 × 1536（高清）", "1536×1536"),
-    S2048("2048x2048", "2048 × 2048（超清）", "2048×2048"),
-    PORTRAIT("1024x1536", "1024 × 1536（竖版）", "竖版 2:3"),
-    LANDSCAPE("1536x1024", "1536 × 1024（横版）", "横版 3:2")
+    S2048("2048x2048", "2048 × 2048（超清）", "2048×2048")
 }
 
 enum class AiImageShape(val label: String, val promptHint: String) {

@@ -583,6 +583,55 @@ class StorageLogicTest {
     }
 
     @Test
+    fun aiModelListHelpersNormalizeAddAndRemoveModelNames() {
+        assertTrue(LocalWorksLogic.isValidModelName("ImageModel"))
+        assertTrue(LocalWorksLogic.isValidModelName("a".repeat(160)))
+        assertFalse(LocalWorksLogic.isValidModelName(""))
+        assertFalse(LocalWorksLogic.isValidModelName("bad model"))
+        assertFalse(LocalWorksLogic.isValidModelName("tab\tmodel"))
+        assertFalse(LocalWorksLogic.isValidModelName("a".repeat(161)))
+
+        assertEquals(
+            listOf("ImageModel", "flux-pro"),
+            LocalWorksLogic.normalizeModelNames(listOf(" ImageModel ", "flux-pro", "ImageModel", "", "bad name"))
+        )
+
+        val base = listOf("ImageModel", "flux-pro")
+        assertEquals(base, LocalWorksLogic.addModelName(base, "ImageModel"))
+        assertEquals(base, LocalWorksLogic.addModelName(base, "  ImageModel  "))
+        assertEquals(base, LocalWorksLogic.addModelName(base, "bad name"))
+        assertEquals(base, LocalWorksLogic.addModelName(base, ""))
+        assertEquals(base + "sdxl", LocalWorksLogic.addModelName(base, " sdxl "))
+
+        assertEquals(listOf("flux-pro"), LocalWorksLogic.removeModelName(base, "ImageModel"))
+        assertEquals(base, LocalWorksLogic.removeModelName(base, "not-there"))
+    }
+
+    @Test
+    fun aiModelListPersistsAndNormalizesAcrossReads() = runTest {
+        val prefsDir = tmp.newFolder("prefs_ai_models")
+        val filesDir = tmp.newFolder("files_ai_models")
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(prefsDir, "badge_prefs_ai_models.preferences_pb") }
+        )
+        val repo = LocalWorksRepository(dataStore, filesDir)
+
+        assertTrue(repo.stateFlow.first().aiModels.isEmpty())
+        assertEquals("", repo.stateFlow.first().activeAiModel)
+
+        repo.setAiModels(listOf("ImageModel", " flux-pro ", "ImageModel", "bad name", ""))
+        repo.setActiveAiModel("  flux-pro  ")
+        val saved = repo.stateFlow.first()
+        assertEquals(listOf("ImageModel", "flux-pro"), saved.aiModels)
+        assertEquals("flux-pro", saved.activeAiModel)
+
+        // 非法名称视为清空选择，而不是写入脏数据
+        repo.setActiveAiModel("bad name")
+        assertEquals("", repo.stateFlow.first().activeAiModel)
+    }
+
+    @Test
     fun imageProcessorSanitizeExportFilenameHandlesSpecialAndBlankInputs() {
         assertEquals("五条悟_剧场版", ImageProcessor.sanitizeExportFilename("五条悟 / 剧场版"))
         assertEquals("badge_work", ImageProcessor.sanitizeExportFilename("   /\\:*?   "))

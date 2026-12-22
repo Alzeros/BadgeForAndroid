@@ -70,7 +70,11 @@ data class PersistedAppState(
     val workNames: List<String> = emptyList(),
     val intervalSeconds: Int = 6,
     val trustedDevice: BondRef? = null,
-    val themeMode: AppThemeMode = AppThemeMode.SYSTEM
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    /** 用户保存过的生图模型列表（不含密钥，非敏感信息）。 */
+    val aiModels: List<String> = emptyList(),
+    /** 创作页当前选中的生图模型。 */
+    val activeAiModel: String = ""
 )
 
 object LocalWorksLogic {
@@ -175,6 +179,35 @@ object LocalWorksLogic {
         val distinct = list.distinct()
         return if (id in distinct) distinct.filter { it != id } else listOf(id) + distinct
     }
+
+    /** 模型名上限，与 AI 设置页的输入限制保持一致。 */
+    const val MODEL_NAME_MAX_LENGTH = 160
+
+    /** 模型名不能为空、不能含空白字符（OpenAI 兼容接口的 model 字段不允空格）。 */
+    fun isValidModelName(name: String): Boolean =
+        name.isNotEmpty() &&
+            name.length <= MODEL_NAME_MAX_LENGTH &&
+            !name.any { it.isWhitespace() }
+
+    /** 去空白、去重、丢弃非法项，保持原有顺序。 */
+    fun normalizeModelNames(models: List<String>): List<String> =
+        models.asSequence()
+            .map { it.trim() }
+            .filter { isValidModelName(it) }
+            .distinct()
+            .toList()
+
+    /** 追加一个模型：已存在则原样返回，否则加到末尾。 */
+    fun addModelName(existing: List<String>, name: String): List<String> {
+        val normalized = name.trim()
+        if (!isValidModelName(normalized)) return existing
+        return if (normalized in existing) existing else existing + normalized
+    }
+
+    fun removeModelName(existing: List<String>, name: String): List<String> {
+        val normalized = name.trim()
+        return if (normalized in existing) existing.filterNot { it == normalized } else existing
+    }
 }
 
 class LocalWorksRepository internal constructor(
@@ -202,7 +235,9 @@ class LocalWorksRepository internal constructor(
                 intervalSeconds = (prefs[KEY_INTERVAL] ?: DEFAULT_INTERVAL_SECONDS)
                     .coerceIn(1, MAX_INTERVAL_SECONDS),
                 trustedDevice = parseBondRef(prefs[KEY_TRUSTED_DEVICE]),
-                themeMode = AppThemeMode.fromStorage(prefs[KEY_THEME_MODE])
+                themeMode = AppThemeMode.fromStorage(prefs[KEY_THEME_MODE]),
+                aiModels = LocalWorksLogic.normalizeModelNames(parseStringList(prefs[KEY_AI_MODELS])),
+                activeAiModel = prefs[KEY_AI_ACTIVE_MODEL]?.trim().orEmpty()
             )
         }
 
@@ -280,6 +315,25 @@ class LocalWorksRepository internal constructor(
     suspend fun setThemeMode(mode: AppThemeMode) {
         dataStore.edit { prefs ->
             prefs[KEY_THEME_MODE] = mode.storageKey
+        }
+    }
+
+    /** 覆盖保存用户自己的生图模型列表（自动去重、丢弃非法项）。 */
+    suspend fun setAiModels(models: List<String>) {
+        dataStore.edit { prefs ->
+            prefs[KEY_AI_MODELS] = json.encodeToString(LocalWorksLogic.normalizeModelNames(models))
+        }
+    }
+
+    /** 保存创作页当前选中的生图模型；非法名称视为清空选择。 */
+    suspend fun setActiveAiModel(model: String) {
+        dataStore.edit { prefs ->
+            val trimmed = model.trim()
+            if (LocalWorksLogic.isValidModelName(trimmed)) {
+                prefs[KEY_AI_ACTIVE_MODEL] = trimmed
+            } else {
+                prefs.remove(KEY_AI_ACTIVE_MODEL)
+            }
         }
     }
 
@@ -570,5 +624,7 @@ class LocalWorksRepository internal constructor(
         private val KEY_TRUSTED_DEVICE = stringPreferencesKey("badgeTrustedDeviceV1")
         private val KEY_THEME_COUNT = intPreferencesKey("themeCount")
         private val KEY_THEME_MODE = stringPreferencesKey("themeMode")
+        private val KEY_AI_MODELS = stringPreferencesKey("aiModels")
+        private val KEY_AI_ACTIVE_MODEL = stringPreferencesKey("aiActiveModel")
     }
 }

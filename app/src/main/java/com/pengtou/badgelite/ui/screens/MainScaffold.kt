@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.only
@@ -113,12 +115,15 @@ fun MainScaffold(
             vm = vm
         )
 
-        // 主内容区：图库列表使用懒加载网格，其余页面使用统一样式的滚动列
-        Box(
+        // 主内容区：图库列表使用懒加载网格，其余页面使用统一样式的滚动列。
+        // BoxWithConstraints 拿到可用高度，供首页按屏高自适应徽章尺寸，
+        // 保证小屏手机上也能一屏显示完整页内容。
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
         ) {
+            val contentHeight = maxHeight
             when {
                 galleryGrid -> GalleryGridScreen(
                     state = state,
@@ -131,36 +136,59 @@ fun MainScaffold(
                     vm = vm,
                     gridState = deviceGalleryGridState
                 )
-                else -> Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(scrollState)
-                        .padding(start = 22.dp, end = 22.dp, top = 12.dp, bottom = 26.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    when {
-                        state.castOpen -> CastPanelScreen(state, vm)
-                        state.networkPage -> DeviceNetworkScreen(state, vm)
-                        state.galleryOpen -> DeviceGalleryEditScreen(state, vm)
-                        state.deviceOpen -> DevicePageScreen(state, vm, onRequestBleScan, onRequestBleReconnect)
-                        state.settingsOpen -> AiSettingsScreen(state, vm)
-                        state.privacyOpen -> PrivacyDataScreen(state, vm, onOpenAppSettings)
-                        state.detail >= 0 -> DetailScreen(state, vm)
-                        state.tab == 0 -> HomeScreen(state, vm)
-                        else -> {
+                else -> {
+                    // 一级页（底部 5 个 Tab）共用同一套骨架：统一页头 + 内容区。
+                    // 内容区在内容不足一屏时垂直居中，溢出时从顶部开始滚动，
+                    // 让五个模块页的视觉重心落在同一位置。
+                    val isTabPage = !state.castOpen && !state.networkPage && !state.galleryOpen &&
+                        !state.deviceOpen && !state.settingsOpen && !state.privacyOpen && state.detail < 0
+                    val titleBlockHeight = if (isTabPage) 43.dp else 0.dp
+                    val bodyMinHeight = (contentHeight - 22.dp - titleBlockHeight).coerceAtLeast(0.dp)
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(scrollState)
+                            .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        if (isTabPage) {
                             Text(
                                 text = TAB_LABELS[state.tab],
                                 color = BadgeColors.TextPrimary,
-                                fontSize = 27.sp,
+                                fontSize = 25.sp,
                                 fontWeight = FontWeight.Bold,
-                                modifier = Modifier.align(Alignment.Start)
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .align(Alignment.Start)
+                                    .padding(bottom = 10.dp)
                             )
-                            when (state.tab) {
-                                1 -> GallerySendingScreen(state, vm)
-                                2 -> CreationScreen(state, vm, onPickPhoto, onTakePhoto)
-                                3 -> TapPlaceholderScreen()
-                                else -> MineScreen(state, vm)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = bodyMinHeight),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                when {
+                                    state.castOpen -> CastPanelScreen(state, vm)
+                                    state.networkPage -> DeviceNetworkScreen(state, vm)
+                                    state.galleryOpen -> DeviceGalleryEditScreen(state, vm)
+                                    state.deviceOpen -> DevicePageScreen(state, vm, onRequestBleScan, onRequestBleReconnect)
+                                    state.settingsOpen -> AiSettingsScreen(state, vm)
+                                    state.privacyOpen -> PrivacyDataScreen(state, vm, onOpenAppSettings)
+                                    state.detail >= 0 -> DetailScreen(state, vm)
+                                    state.tab == 0 -> HomeScreen(state, vm, bodyMinHeight)
+                                    state.tab == 1 -> GallerySendingScreen(state, vm)
+                                    state.tab == 2 -> CreationScreen(state, vm, onPickPhoto, onTakePhoto)
+                                    state.tab == 3 -> TapPlaceholderScreen()
+                                    else -> MineScreen(state, vm)
+                                }
                             }
                         }
                     }

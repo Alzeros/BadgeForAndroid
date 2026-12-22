@@ -104,12 +104,30 @@ jobs:
           printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/signing/release.jks"
           ls -l "$RUNNER_TEMP/signing/release.jks"
 
+      - name: 检查预置生图服务配置
+        shell: bash
+        env:
+          AI_PRESET_URL: ${{ vars.BADGE_AI_PRESET_URL || secrets.BADGE_AI_PRESET_URL }}
+          AI_PRESET_MODEL: ${{ vars.BADGE_AI_PRESET_MODEL || secrets.BADGE_AI_PRESET_MODEL }}
+          AI_PRESET_KEY: ${{ secrets.BADGE_AI_PRESET_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AI_PRESET_KEY:-}" ]]; then
+            echo "::warning::未配置 BADGE_AI_PRESET_KEY：本次安装包不会内置生图服务，测试者需要自行在应用内填写。"
+          else
+            echo "预置生图服务：${AI_PRESET_URL:-（使用内置默认地址）} / 模型 ${AI_PRESET_MODEL:-ImageModel}"
+          fi
+
       - name: 运行单元测试并构建 Release APK
         env:
           RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/signing/release.jks
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          # 预置生图服务：地址/模型名可放在仓库 Variables，密钥必须放在 Secrets
+          BADGE_AI_PRESET_URL: ${{ vars.BADGE_AI_PRESET_URL || secrets.BADGE_AI_PRESET_URL }}
+          BADGE_AI_PRESET_MODEL: ${{ vars.BADGE_AI_PRESET_MODEL || secrets.BADGE_AI_PRESET_MODEL }}
+          BADGE_AI_PRESET_KEY: ${{ secrets.BADGE_AI_PRESET_KEY }}
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleRelease --stacktrace

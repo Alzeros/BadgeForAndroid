@@ -4,6 +4,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -207,6 +208,23 @@ class AiProtocolTest {
         assertEquals("https://api.vtry.de/v1/models", AiProtocol.modelsEndpoint("https://api.vtry.de/v1/models"))
         assertEquals("", AiProtocol.modelsEndpoint("http://api.vtry.de/v1"))
         assertEquals("", AiProtocol.modelsEndpoint("https://api.vtry.de/v1?x=1"))
+    }
+
+    @Test
+    fun imageSizesAreAllSquareBecauseBadgeOutputIsFixedCircle() {
+        // 吧唧固定输出 466×466 圆形图，非方形分辨率一律不提供
+        assertEquals(4, AiImageSize.entries.size)
+        for (size in AiImageSize.entries) {
+            val parts = size.apiValue.split("x")
+            assertEquals("size must be WxH", 2, parts.size)
+            val w = parts[0].toIntOrNull()
+            val h = parts[1].toIntOrNull()
+            assertNotNull("width must be numeric for ${size.name}", w)
+            assertNotNull("height must be numeric for ${size.name}", h)
+            assertEquals("${size.name} must be square", w, h)
+            assertTrue("${size.name} must be at least the 466px badge edge", w!! >= 466)
+        }
+        assertEquals(AiImageSize.S1024, AiGenerateOptions().size)
     }
 
     @Test

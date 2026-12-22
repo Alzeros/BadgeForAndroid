@@ -21,6 +21,7 @@ import com.pengtou.badgelite.data.update.UpdateCheckResult
 import com.pengtou.badgelite.protocol.AiImageQuality
 import com.pengtou.badgelite.protocol.AiImageShape
 import com.pengtou.badgelite.protocol.AiImageSize
+import com.pengtou.badgelite.protocol.AiPreset
 import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.protocol.AiServiceConfig
 import com.pengtou.badgelite.protocol.AiWatermarkMode
@@ -1870,15 +1871,36 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(configuring = true) }
         viewModelScope.launch {
             try {
-                val s = aiVault.readService()
-                savedUrl = s?.url ?: AiProtocol.DEFAULT_URL
-                savedModel = s?.model ?: AiProtocol.DEFAULT_MODEL
+                // 优先级：用户自己保存的配置 > 随包预置 > 内置默认值
+                val persisted = worksRepo.stateFlow.first()
+                val saved = aiVault.readService()
+                val preset = if (saved == null) AiPreset.toServiceConfig() else null
+                val active = saved ?: preset
+                savedUrl = active?.url ?: AiProtocol.DEFAULT_URL
+                savedModel = active?.model ?: AiProtocol.DEFAULT_MODEL
+
+                // 模型列表 = 已保存的列表 ∪ 当前服务模型；选中项必须仍在列表内
+                val models = LocalWorksLogic.addModelName(
+                    LocalWorksLogic.normalizeModelNames(persisted.aiModels),
+                    savedModel
+                )
+                val activeModel = persisted.activeAiModel
+                    .takeIf { it in models }
+                    ?: savedModel
+                if (models != persisted.aiModels) runCatching { worksRepo.setAiModels(models) }
+                if (activeModel != persisted.activeAiModel) {
+                    runCatching { worksRepo.setActiveAiModel(activeModel) }
+                }
+
                 _ui.update {
                     it.copy(
-                        configured = s != null,
+                        configured = active != null,
+                        presetOnly = preset != null,
                         savedUrl = savedUrl,
-                        // 创作页展示的「当前模型」必须与实际保存的一致，避免显示未生效的草稿。
-                        model = savedModel
+                        // 创作页展示的「当前模型」必须与实际生效的一致，避免显示未生效的草稿。
+                        model = savedModel,
+                        aiModels = models,
+                        activeModel = activeModel
                     )
                 }
             } catch (_: Throwable) {
@@ -1889,6 +1911,10 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** 当前实际生效的生图服务：用户保存的配置优先，其次是随包预置。 */
+    private suspend fun resolveService(): AiServiceConfig? =
+        aiVault.readService() ?: AiPreset.toServiceConfig()
+
     fun showAiConfig() {
         val st = _ui.value
         if (st.configuring || st.generating) return
@@ -1896,7 +1922,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 address = savedUrl,
-                model = savedModel,
+                // 设置页展示创作页当前选中的模型，保存后即成为新的选中项
+                model = st.activeModel.ifBlank { savedModel },
                 draftKey = "",
                 fetchingModels = false,
                 availableModels = emptyList(),
@@ -1944,6 +1971,69 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     fun updateAiDraftKey(v: String) { _ui.update { it.copy(draftKey = v) } }
     fun selectAiModel(modelId: String) { _ui.update { it.copy(model = modelId.take(160)) } }
 
+    // ---------- 创作页模型选择 ----------
+
+    /** 切换创作页当前使用的生图模型（不改动已保存的服务配置）。 */
+    fun selectActiveModel(model: String) {
+        val normalized = model.trim()
+        if (!LocalWorksLogic.isValidModelName(normalized)) return
+        if (_ui.value.activeModel == normalized) return
+        _ui.update { it.copy(activeModel = normalized) }
+        viewModelScope.launch {
+            try {
+                worksRepo.setActiveAiModel(normalized)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("模型切换保存失败，请重试")
+            }
+        }
+    }
+
+    /** 手动添加一个模型并立即选中。 */
+    fun addAiModel(raw: String) {
+        val normalized = raw.trim()
+        if (!LocalWorksLogic.isValidModelName(normalized)) {
+            note("模型名称不能为空或包含空格，且不超过 ${LocalWorksLogic.MODEL_NAME_MAX_LENGTH} 个字符")
+            return
+        }
+        val next = LocalWorksLogic.addModelName(_ui.value.aiModels, normalized)
+        _ui.update { it.copy(aiModels = next, activeModel = normalized) }
+        viewModelScope.launch {
+            try {
+                worksRepo.setAiModels(next)
+                worksRepo.setActiveAiModel(normalized)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("模型保存失败，请重试")
+            }
+        }
+    }
+
+    /** 从列表中移除一个模型；至少保留一个，移除当前选中项时自动改选第一个。 */
+    fun removeAiModel(model: String) {
+        val normalized = model.trim()
+        val next = LocalWorksLogic.removeModelName(_ui.value.aiModels, normalized)
+        if (next.size == _ui.value.aiModels.size) return
+        if (next.isEmpty()) {
+            note("至少保留一个模型")
+            return
+        }
+        val nextActive = if (_ui.value.activeModel == normalized) next.first() else _ui.value.activeModel
+        _ui.update { it.copy(aiModels = next, activeModel = nextActive) }
+        viewModelScope.launch {
+            try {
+                worksRepo.setAiModels(next)
+                worksRepo.setActiveAiModel(nextActive)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("模型保存失败，请重试")
+            }
+        }
+    }
+
     fun setAiImageSize(size: AiImageSize) {
         _ui.update { it.copy(aiOptions = it.aiOptions.copy(size = size)) }
     }
@@ -1976,14 +2066,21 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 var key = st.draftKey.trim()
                 if (key.isEmpty()) {
+                    // 留空时沿用同一地址下已有的密钥：本机保存的优先，其次是随包预置
                     val prev = aiVault.readService()
-                    if (prev == null || prev.url != normalizedEndpoint) {
+                    val preset = AiPreset.toServiceConfig()
+                    val reuse = when {
+                        prev != null && prev.url == normalizedEndpoint -> prev.key
+                        preset != null && preset.url == normalizedEndpoint -> preset.key
+                        else -> null
+                    }
+                    if (reuse == null) {
                         if (token == modelsToken.get()) {
                             _ui.update { it.copy(modelsHint = "请先填写 API Key（更换服务地址后需重新填写）") }
                         }
                         return@launch
                     }
-                    key = prev.key
+                    key = reuse
                 }
                 if (!AiProtocol.isValidKey(key)) {
                     if (token == modelsToken.get()) {
@@ -2053,18 +2150,45 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 var key = st.draftKey.trim()
                 if (key.isEmpty()) {
+                    // 留空时沿用同一地址下已有的密钥：本机保存的优先，其次是随包预置
                     val prev = aiVault.readService()
-                    if (prev == null || prev.url != url) {
+                    val preset = AiPreset.toServiceConfig()
+                    val reuse = when {
+                        prev != null && prev.url == url -> prev.key
+                        preset != null && preset.url == url -> preset.key
+                        else -> null
+                    }
+                    if (reuse == null) {
                         note("首次配置或更换服务地址时请填写密钥")
                         return@launch
                     }
-                    key = prev.key
+                    key = reuse
                 }
                 if (!AiProtocol.isValidKey(key)) { note("请检查密钥长度和空格"); return@launch }
                 aiVault.storeService(AiServiceConfig(url = url, model = model, key = key))
+                // 换了服务地址就重置模型列表，避免把上一个服务的模型带到新服务上
+                val urlChanged = savedUrl != url
+                val nextModels = if (urlChanged) {
+                    listOf(model)
+                } else {
+                    LocalWorksLogic.addModelName(_ui.value.aiModels, model)
+                }
                 savedUrl = url
                 savedModel = model
-                _ui.update { it.copy(configured = true, savedUrl = url, feedback = "") }
+                _ui.update {
+                    it.copy(
+                        configured = true,
+                        presetOnly = false,
+                        savedUrl = url,
+                        feedback = "",
+                        aiModels = nextModels,
+                        activeModel = model
+                    )
+                }
+                runCatching {
+                    worksRepo.setAiModels(nextModels)
+                    worksRepo.setActiveAiModel(model)
+                }
                 closeAiConfig()
                 note("已安全保存，生成时才会验证密钥")
             } catch (_: Throwable) {
@@ -2076,11 +2200,16 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun requestClearAiService() {
+        val hasPreset = AiPreset.isAvailable
         _ui.update {
             it.copy(
                 dialog = ConfirmDialogState(
                     title = "清除 AI 服务设置？",
-                    message = "将移除本机保存的密钥、地址和模型，不影响已有作品。",
+                    message = if (hasPreset) {
+                        "将移除本机保存的密钥、地址和模型，不影响已有作品。清除后会恢复为随包预置的生图服务。"
+                    } else {
+                        "将移除本机保存的密钥、地址和模型，不影响已有作品。"
+                    },
                     confirmLabel = "确认清除",
                     destructive = true,
                     onConfirm = { clearAiService() }
@@ -2095,11 +2224,27 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 aiVault.forgetService()
-                savedUrl = AiProtocol.DEFAULT_URL
-                savedModel = AiProtocol.DEFAULT_MODEL
-                _ui.update { it.copy(configured = false, savedUrl = savedUrl) }
+                // 清除自定义配置后回到随包预置；没有预置才真正变成「未配置」
+                val preset = AiPreset.toServiceConfig()
+                savedUrl = preset?.url ?: AiProtocol.DEFAULT_URL
+                savedModel = preset?.model ?: AiProtocol.DEFAULT_MODEL
+                val nextModels = listOfNotNull(preset?.model)
+                val nextActive = preset?.model.orEmpty()
+                _ui.update {
+                    it.copy(
+                        configured = preset != null,
+                        presetOnly = preset != null,
+                        savedUrl = savedUrl,
+                        aiModels = nextModels,
+                        activeModel = nextActive
+                    )
+                }
+                runCatching {
+                    worksRepo.setAiModels(nextModels)
+                    worksRepo.setActiveAiModel(nextActive)
+                }
                 closeAiConfig()
-                note("已清除本机 AI 配置")
+                note(if (preset != null) "已清除自定义配置，恢复预置生图服务" else "已清除本机 AI 配置")
             } catch (_: Throwable) {
                 note("未能清除配置")
             } finally {
@@ -2123,12 +2268,17 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(generating = true, feedback = "正在生成（${options.size.shortLabel}），请稍候…") }
         viewModelScope.launch {
             try {
-                val svc = aiVault.readService()
+                val svc = resolveService()
                 if (svc == null || svc.url != savedUrl || AiProtocol.endpoint(svc.url) != svc.url) {
                     _ui.update { it.copy(feedback = "请重新配置 AI 服务") }
                     return@launch
                 }
-                when (val res = aiClient.generate(svc, prompt, options) {
+                // 创作页选中的模型优先；没有选中项时回退到配置里保存的模型
+                val chosenModel = st.activeModel.trim()
+                    .takeIf { LocalWorksLogic.isValidModelName(it) }
+                    ?: svc.model
+                val effective = svc.copy(model = chosenModel)
+                when (val res = aiClient.generate(effective, prompt, options) {
                     _ui.update { it.copy(feedback = "正在读取图片…") }
                 }) {
                     is GenerateResult.Success -> _ui.update {
