@@ -37,6 +37,8 @@ class MainActivity : ComponentActivity() {
     private val viewModel: BadgeViewModel by viewModels()
     private var pendingBleRequest = PendingBleRequest.SCAN
     private var pendingInstallFile: File? = null
+    private var pendingCameraFile: File? = null
+    private var pendingCameraUri: Uri? = null
 
     private val blePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -61,11 +63,33 @@ class MainActivity : ComponentActivity() {
         else viewModel.note("未选择图片")
     }
 
+    private val cameraLauncher = registerForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { ok ->
+        val uri = pendingCameraUri
+        val file = pendingCameraFile
+        pendingCameraUri = null
+        pendingCameraFile = null
+        if (ok && uri != null) {
+            viewModel.loadCropFromUri(uri)
+        } else {
+            file?.let { runCatching { it.delete() } }
+            viewModel.note("未拍摄照片")
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingBleRequest = savedInstanceState?.getString(STATE_PENDING_BLE)
             ?.let { name -> PendingBleRequest.entries.firstOrNull { it.name == name } }
             ?: PendingBleRequest.SCAN
+        savedInstanceState?.getString(STATE_PENDING_CAMERA_PATH)?.let { path ->
+            val file = File(path)
+            pendingCameraFile = file
+            pendingCameraUri = runCatching {
+                FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            }.getOrNull()
+        }
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT)
@@ -82,6 +106,12 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 viewModel.installRequests.collect { file -> requestInstall(file) }
+            }
+        }
+
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.shareRequests.collect { req -> shareImageFile(req.file, req.title) }
             }
         }
 
@@ -114,7 +144,9 @@ class MainActivity : ComponentActivity() {
                         photoPickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                         )
-                    }
+                    },
+                    onTakePhoto = { launchCameraCapture() },
+                    onOpenAppSettings = { openAppSettings() }
                 )
             }
         }
@@ -123,6 +155,7 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(STATE_PENDING_BLE, pendingBleRequest.name)
+        pendingCameraFile?.let { outState.putString(STATE_PENDING_CAMERA_PATH, it.absolutePath) }
     }
 
     override fun onStart() {
@@ -183,6 +216,56 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun launchCameraCapture() {
+        try {
+            val dir = File(cacheDir, "camera").apply { mkdirs() }
+            dir.listFiles()?.forEach { old ->
+                if (old.isFile) runCatching { old.delete() }
+            }
+            val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            pendingCameraFile = file
+            pendingCameraUri = uri
+            cameraLauncher.launch(uri)
+        } catch (_: Throwable) {
+            pendingCameraFile = null
+            pendingCameraUri = null
+            viewModel.note("无法打开相机，请检查设备相机支持")
+        }
+    }
+
+    private fun shareImageFile(file: File, title: String) {
+        if (!file.isFile) {
+            viewModel.note("分享图片不存在，请重试")
+            return
+        }
+        try {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "image/png"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, title)
+                clipData = ClipData.newRawUri(title, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "分享吧唧作品"))
+        } catch (_: Throwable) {
+            viewModel.note("无法调起系统分享")
+        }
+    }
+
+    private fun openAppSettings() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", packageName, null)
+            )
+            startActivity(intent)
+        } catch (_: Throwable) {
+            viewModel.note("无法打开系统设置，请前往系统应用管理查看权限")
+        }
+    }
+
     private fun requestBlePermissionsAndScan() {
         requestBlePermissions(PendingBleRequest.SCAN)
     }
@@ -210,6 +293,7 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val STATE_PENDING_BLE = "pending_ble_request"
+        private const val STATE_PENDING_CAMERA_PATH = "pending_camera_path"
         private val LIGHT_MODE_DARK_SCRIM = Color.argb(0x80, 0x1b, 0x1b, 0x1b)
     }
 }

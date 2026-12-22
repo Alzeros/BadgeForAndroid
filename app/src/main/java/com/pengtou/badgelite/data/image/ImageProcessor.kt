@@ -1,5 +1,6 @@
 package com.pengtou.badgelite.data.image
 
+import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -7,13 +8,17 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
+import android.graphics.LinearGradient
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Shader
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import androidx.exifinterface.media.ExifInterface
 import com.pengtou.badgelite.R
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
@@ -27,6 +32,14 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import kotlin.math.max
 import kotlin.math.min
+
+enum class BadgeFrameStyle(val label: String) {
+    NONE("无边框"),
+    WHITE("经典白边"),
+    SILVER("金属银环"),
+    ROSE("樱粉霓虹"),
+    GOLD("香槟金环")
+}
 
 data class CropBounds(
     val left: Float,
@@ -234,13 +247,31 @@ class ImageProcessor(context: Context) {
         }
     }
 
+    suspend fun transformBitmap(
+        source: Bitmap,
+        rotateDegrees: Float = 0f,
+        flipHorizontal: Boolean = false
+    ): Bitmap = withContext(Dispatchers.Default) {
+        require(!source.isRecycled && source.width > 0 && source.height > 0) {
+            "Source bitmap is invalid or recycled"
+        }
+        val matrix = Matrix()
+        if (flipHorizontal) {
+            matrix.postScale(-1f, 1f, source.width / 2f, source.height / 2f)
+        }
+        if (rotateDegrees != 0f) {
+            matrix.postRotate(rotateDegrees)
+        }
+        Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+    }
+
     suspend fun renderCroppedBadgePng(
         source: Bitmap,
         zoom: Float,
         ratio: Float,
         shiftX: Float,
         shiftY: Float,
-        whiteEdge: Boolean
+        frameStyle: BadgeFrameStyle = BadgeFrameStyle.NONE
     ): ByteArray = withContext(Dispatchers.Default) {
         require(!source.isRecycled && source.width > 0 && source.height > 0) {
             "Source bitmap is invalid or recycled"
@@ -266,15 +297,7 @@ class ImageProcessor(context: Context) {
                 RectF(bounds.left, bounds.top, bounds.right, bounds.bottom),
                 bitmapPaint
             )
-            if (whiteEdge) {
-                val strokeWidth = edge * WHITE_RING_RATIO
-                val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.STROKE
-                    color = Color.WHITE
-                    this.strokeWidth = strokeWidth
-                }
-                canvas.drawCircle(edge / 2f, edge / 2f, (edge - strokeWidth) / 2f, ringPaint)
-            }
+            drawFrameOverlay(canvas, edge, frameStyle)
             canvas.restore()
 
             val baos = ByteArrayOutputStream()
@@ -285,6 +308,146 @@ class ImageProcessor(context: Context) {
         } finally {
             if (!output.isRecycled) output.recycle()
         }
+    }
+
+    private fun drawFrameOverlay(canvas: Canvas, edge: Float, style: BadgeFrameStyle) {
+        if (style == BadgeFrameStyle.NONE) return
+        val strokeWidth = edge * WHITE_RING_RATIO
+        val radius = (edge - strokeWidth) / 2f
+        val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.style = Paint.Style.STROKE
+            this.strokeWidth = strokeWidth
+        }
+        when (style) {
+            BadgeFrameStyle.NONE -> return
+            BadgeFrameStyle.WHITE -> {
+                ringPaint.color = Color.WHITE
+            }
+            BadgeFrameStyle.SILVER -> {
+                ringPaint.shader = LinearGradient(
+                    0f, 0f, edge, edge,
+                    intArrayOf(
+                        Color.parseColor("#FFFFFF"),
+                        Color.parseColor("#B6BECB"),
+                        Color.parseColor("#EFF3F8"),
+                        Color.parseColor("#8D96A6")
+                    ),
+                    floatArrayOf(0f, 0.38f, 0.72f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            BadgeFrameStyle.ROSE -> {
+                ringPaint.shader = LinearGradient(
+                    0f, 0f, edge, edge,
+                    intArrayOf(
+                        Color.parseColor("#FFA6BD"),
+                        Color.parseColor("#E6486E"),
+                        Color.parseColor("#FF7FA2"),
+                        Color.parseColor("#C2254E")
+                    ),
+                    floatArrayOf(0f, 0.36f, 0.72f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+            BadgeFrameStyle.GOLD -> {
+                ringPaint.shader = LinearGradient(
+                    0f, 0f, edge, edge,
+                    intArrayOf(
+                        Color.parseColor("#FFF4CC"),
+                        Color.parseColor("#C89B42"),
+                        Color.parseColor("#FCE49E"),
+                        Color.parseColor("#A97B29")
+                    ),
+                    floatArrayOf(0f, 0.38f, 0.72f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+            }
+        }
+        canvas.drawCircle(edge / 2f, edge / 2f, radius, ringPaint)
+    }
+
+    /** 将主题图或自建作品导出为 466×466 圆形 PNG，便于保存相册或分享。 */
+    suspend fun renderWorkExportPng(id: Int, photos: List<String>): ByteArray = withContext(Dispatchers.IO) {
+        if (id >= THEME_DRAWABLES.size) {
+            val filename = photos.getOrNull(id - THEME_DRAWABLES.size)
+            if (!LocalWorksLogic.isValidWorkFilename(filename)) {
+                throw IllegalArgumentException("无效的作品文件")
+            }
+            val file = File(appContext.filesDir, filename!!)
+            if (!file.isFile) throw IllegalStateException("作品文件不存在")
+            return@withContext file.readBytes()
+        }
+        require(id in THEME_DRAWABLES.indices) { "无效的作品编号" }
+        val src = decodeThemeBitmap(id)
+        try {
+            renderCroppedBadgePng(
+                source = src,
+                zoom = 1f,
+                ratio = src.width.toFloat() / src.height.toFloat(),
+                shiftX = 0f,
+                shiftY = 0f,
+                frameStyle = BadgeFrameStyle.NONE
+            )
+        } finally {
+            if (!src.isRecycled) src.recycle()
+        }
+    }
+
+    /** 保存 PNG 到系统相册（Pictures/BadgeForAndroid）。 */
+    suspend fun saveToSystemGallery(pngBytes: ByteArray, displayName: String): Boolean = withContext(Dispatchers.IO) {
+        val safeName = sanitizeExportFilename(displayName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "$safeName.png")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(
+                    MediaStore.Images.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_PICTURES}/BadgeForAndroid"
+                )
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = appContext.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return@withContext false
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    out.write(pngBytes)
+                    out.flush()
+                } ?: throw IllegalStateException("openOutputStream returned null")
+                val done = ContentValues().apply {
+                    put(MediaStore.Images.Media.IS_PENDING, 0)
+                }
+                resolver.update(uri, done, null, null)
+                true
+            } catch (ce: CancellationException) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw ce
+            } catch (_: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                false
+            }
+        } else {
+            val dir = appContext.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+                ?: return@withContext false
+            val targetDir = File(dir, "BadgeForAndroid").apply { mkdirs() }
+            val target = File(targetDir, "${safeName}_${System.currentTimeMillis()}.png")
+            runCatching {
+                target.writeBytes(pngBytes)
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    /** 将导出 PNG 写入 cacheDir/share 供系统分享使用，并清理历史分享缓存。 */
+    suspend fun writeSharePng(pngBytes: ByteArray, displayName: String): File = withContext(Dispatchers.IO) {
+        val shareDir = File(appContext.cacheDir, "share").apply { mkdirs() }
+        shareDir.listFiles()?.forEach { old ->
+            if (old.isFile) runCatching { old.delete() }
+        }
+        val safeName = sanitizeExportFilename(displayName)
+        val outFile = File(shareDir, "$safeName.png")
+        outFile.writeBytes(pngBytes)
+        outFile
     }
 
     private fun exifMatrix(orientation: Int): Matrix? = when (orientation) {
@@ -346,6 +509,16 @@ class ImageProcessor(context: Context) {
                 sample *= 2L
             }
             return sample.toInt()
+        }
+
+        fun sanitizeExportFilename(raw: String): String {
+            val cleaned = raw.trim()
+                .replace(Regex("[\\\\/:*?\"<>|\\x00-\\x1f\\s]+"), "_")
+                .replace(Regex("_+"), "_")
+                .trim('_', '.')
+                .take(40)
+                .trimEnd('_', '.')
+            return cleaned.ifEmpty { "badge_work" }
         }
 
         fun computeCropBounds(

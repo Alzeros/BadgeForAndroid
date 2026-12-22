@@ -23,6 +23,10 @@ internal object WorkBitmapCache {
         if (!bitmap.isRecycled) cache.put(filename, bitmap)
     }
 
+    fun clear() {
+        cache.evictAll()
+    }
+
     private fun cacheSizeBytes(): Int =
         (Runtime.getRuntime().maxMemory() / 8L)
             .coerceIn(MIN_CACHE_BYTES, MAX_CACHE_BYTES)

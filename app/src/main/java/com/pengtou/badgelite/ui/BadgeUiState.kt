@@ -1,7 +1,10 @@
 package com.pengtou.badgelite.ui
 
 import android.graphics.Bitmap
+import com.pengtou.badgelite.data.image.BadgeFrameStyle
 import com.pengtou.badgelite.data.storage.AppThemeMode
+import com.pengtou.badgelite.data.storage.LocalStorageStats
+import com.pengtou.badgelite.data.storage.ThemeCategory
 import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.protocol.BadgeDevice
 import com.pengtou.badgelite.protocol.BadgeStatus
@@ -38,6 +41,7 @@ data class BadgeUiState(
     val slotDraft: String = "",
     val networkPage: Boolean = false,
     val settingsOpen: Boolean = false,
+    val privacyOpen: Boolean = false,
     val castOpen: Boolean = false,
 
     // BLE 与设备状态
@@ -85,7 +89,9 @@ data class BadgeUiState(
 
     // 图库搜索与筛选
     val filter: Int = 0,
+    val themeCategory: ThemeCategory = ThemeCategory.ALL,
     val query: String = "",
+    val exporting: Boolean = false,
 
     // 创作：相册裁剪与 AI 生图
     val creationMode: Int = 0,
@@ -94,7 +100,9 @@ data class BadgeUiState(
     val cropRatio: Float = 1f,
     val cropShiftX: Float = 0f,
     val cropShiftY: Float = 0f,
-    val whiteEdge: Boolean = false,
+    val frameStyle: BadgeFrameStyle = BadgeFrameStyle.NONE,
+    val cropName: String = "",
+    val cropTransformed: Boolean = false,
     val cropBusy: Boolean = false,
 
     val configured: Boolean = false,
@@ -116,6 +124,10 @@ data class BadgeUiState(
     val updateDialogVisible: Boolean = false,
     val updateDownloading: Boolean = false,
     val updateProgress: Int = 0,
+
+    // 隐私与本机存储统计
+    val storageStats: LocalStorageStats = LocalStorageStats(),
+    val storageBusy: Boolean = false,
 
     // 弹窗
     val dialog: ConfirmDialogState? = null

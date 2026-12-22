@@ -45,4 +45,15 @@ class UiFormatTest {
         assertEquals("59 秒", intervalLabel(59))
         assertEquals("6 秒", intervalLabel(6))
     }
+
+    @Test
+    fun formatStorageSizeBoundaries() {
+        assertEquals("0 KB", formatStorageSize(0))
+        assertEquals("0 KB", formatStorageSize(-100))
+        assertEquals("512 B", formatStorageSize(512))
+        assertEquals("1.0 KB", formatStorageSize(1024))
+        assertEquals("15.5 KB", formatStorageSize(15 * 1024 + 512))
+        assertEquals("1.00 MB", formatStorageSize(1024L * 1024L))
+        assertEquals("2.50 MB", formatStorageSize(2L * 1024L * 1024L + 512L * 1024L))
+    }
 }

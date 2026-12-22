@@ -80,6 +80,8 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
     val density = LocalDensity.current
     val swipeThreshold = remember(density) { with(density) { 35.dp.toPx() } }
 
+    val showingLocalPreview = !state.connected && !(state.bound.isNotEmpty() && state.lastImage != null)
+
     Spacer(modifier = Modifier.height(6.dp))
     Box(
         modifier = Modifier
@@ -94,13 +96,17 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
             )
             .clip(CircleShape)
             .background(ringBrush)
-            .pointerInput(state.connected, swipeThreshold) {
+            .pointerInput(state.connected, showingLocalPreview, swipeThreshold) {
                 detectHorizontalDragGestures(
                     onDragStart = { dragAccum = 0f },
                     onHorizontalDrag = { _, dragAmount -> dragAccum += dragAmount },
                     onDragEnd = {
-                        if (state.connected && kotlin.math.abs(dragAccum) >= swipeThreshold) {
-                            vm.stepPicture(if (dragAccum < 0f) 1 else -1)
+                        if (kotlin.math.abs(dragAccum) >= swipeThreshold) {
+                            val dir = if (dragAccum < 0f) 1 else -1
+                            when {
+                                state.connected -> vm.stepPicture(dir)
+                                showingLocalPreview -> vm.stepLocalPreview(dir)
+                            }
                         }
                     }
                 )
@@ -146,7 +152,7 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
     val modeLabel = when {
         state.connected -> "正在展示"
         state.bound.isNotEmpty() && state.lastImage != null -> "上次同步"
-        else -> "手机预览"
+        else -> "手机预览 · 左右滑动切图"
     }
     val mainTitle = when {
         state.connected -> vm.titleForSlot(state.status?.slot ?: 0)

@@ -46,8 +46,10 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pengtou.badgelite.BuildConfig
 import com.pengtou.badgelite.R
+import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.theme.BadgeColors
+import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 
 private val TAB_LABELS = listOf("首页", "图库", "创作", "碰一碰", "我的")
 private val TAB_ICONS = listOf(
@@ -63,7 +65,9 @@ fun MainScaffold(
     vm: BadgeViewModel,
     onRequestBleScan: () -> Unit,
     onRequestBleReconnect: () -> Unit,
-    onPickPhoto: () -> Unit
+    onPickPhoto: () -> Unit,
+    onTakePhoto: () -> Unit,
+    onOpenAppSettings: () -> Unit
 ) {
     val state by vm.ui.collectAsStateWithLifecycle()
     val scrollState = rememberScrollState()
@@ -72,8 +76,8 @@ fun MainScaffold(
 
     val pageKey = listOf(
         state.castOpen, state.networkPage, state.galleryOpen, state.editSlot,
-        state.deviceOpen, state.settingsOpen, state.editingName, state.detail, state.tab,
-        state.creationMode
+        state.deviceOpen, state.settingsOpen, state.privacyOpen, state.editingName,
+        state.detail, state.tab, state.creationMode
     )
     LaunchedEffect(pageKey) {
         scrollState.scrollTo(0)
@@ -86,7 +90,7 @@ fun MainScaffold(
     BackHandler(enabled = interceptBack) { vm.onBackPress() }
 
     val galleryGrid = !state.castOpen && !state.networkPage && !state.galleryOpen &&
-        !state.deviceOpen && !state.settingsOpen && state.detail < 0 && state.tab == 1 &&
+        !state.deviceOpen && !state.settingsOpen && !state.privacyOpen && state.detail < 0 && state.tab == 1 &&
         !(state.sending && state.selected.isNotEmpty())
     val deviceGalleryGrid = !state.castOpen && !state.networkPage &&
         state.galleryOpen && state.editSlot == 0
@@ -103,7 +107,7 @@ fun MainScaffold(
         // 顶部栏
         BadgeTopBar(
             showMultiSelect = state.tab == 1 && state.detail < 0 && !state.deviceOpen &&
-                !state.sending && !state.castOpen && !state.settingsOpen,
+                !state.sending && !state.castOpen && !state.settingsOpen && !state.privacyOpen,
             selecting = state.selecting,
             operation = state.operation,
             vm = vm
@@ -141,6 +145,7 @@ fun MainScaffold(
                         state.galleryOpen -> DeviceGalleryEditScreen(state, vm)
                         state.deviceOpen -> DevicePageScreen(state, vm, onRequestBleScan, onRequestBleReconnect)
                         state.settingsOpen -> AiSettingsScreen(state, vm)
+                        state.privacyOpen -> PrivacyDataScreen(state, vm, onOpenAppSettings)
                         state.detail >= 0 -> DetailScreen(state, vm)
                         state.tab == 0 -> HomeScreen(state, vm)
                         else -> {
@@ -153,7 +158,7 @@ fun MainScaffold(
                             )
                             when (state.tab) {
                                 1 -> GallerySendingScreen(state, vm)
-                                2 -> CreationScreen(state, vm, onPickPhoto)
+                                2 -> CreationScreen(state, vm, onPickPhoto, onTakePhoto)
                                 3 -> TapPlaceholderScreen()
                                 else -> MineScreen(state, vm)
                             }
@@ -163,12 +168,15 @@ fun MainScaffold(
             }
         }
 
-        // 批量发送底部操作条
+        // 批量发送 / 批量删除底部操作条
         if (state.selecting && !state.sending && !state.deviceOpen && !state.castOpen) {
+            val themeCount = LocalWorksLogic.THEME_TITLES.size
+            val deletableCount = state.selected.count { it >= themeCount && it in state.favorites }
             BatchSendBar(
                 batchResult = state.batchResult,
                 selectedCount = state.selected.size,
-                enabled = state.selected.isNotEmpty() && !state.operation,
+                deletableCount = deletableCount,
+                enabled = state.selected.isNotEmpty() && !state.operation && !state.storageBusy,
                 vm = vm
             )
         }
@@ -289,6 +297,7 @@ private fun BadgeTopBar(
 private fun BatchSendBar(
     batchResult: String,
     selectedCount: Int,
+    deletableCount: Int,
     enabled: Boolean,
     vm: BadgeViewModel
 ) {
@@ -301,22 +310,50 @@ private fun BatchSendBar(
         if (batchResult.isNotEmpty()) {
             Text(batchResult, color = BadgeColors.Muted, fontSize = 14.sp)
         }
-        Button(
-            onClick = { vm.planBatch() },
-            enabled = enabled,
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = BadgeColors.PrimaryBtn,
-                contentColor = Color.White,
-                disabledContainerColor = BadgeColors.PrimaryBtn.copy(alpha = 0.45f),
-                disabledContentColor = Color.White.copy(alpha = 0.6f)
-            ),
-            modifier = Modifier.fillMaxWidth().height(48.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Text(
-                if (selectedCount > 0) "发送到吧唧（$selectedCount 张）"
-                else "请选择要发送的图片"
-            )
+            if (deletableCount > 0) {
+                Button(
+                    onClick = { vm.requestBatchDeleteSelected() },
+                    enabled = enabled,
+                    shape = RoundedCornerShape(12.dp),
+                    border = secondaryButtonBorder(),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = BadgeColors.SecondarySurface,
+                        contentColor = BadgeColors.Danger,
+                        disabledContainerColor = BadgeColors.SecondarySurface.copy(alpha = 0.55f),
+                        disabledContentColor = BadgeColors.Muted.copy(alpha = 0.6f)
+                    ),
+                    modifier = Modifier.weight(0.95f).height(48.dp)
+                ) {
+                    Text("删除自建（$deletableCount）", maxLines = 1, softWrap = false)
+                }
+            }
+            Button(
+                onClick = { vm.planBatch() },
+                enabled = enabled,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BadgeColors.PrimaryBtn,
+                    contentColor = Color.White,
+                    disabledContainerColor = BadgeColors.PrimaryBtn.copy(alpha = 0.45f),
+                    disabledContentColor = Color.White.copy(alpha = 0.6f)
+                ),
+                modifier = Modifier.weight(1.3f).height(48.dp)
+            ) {
+                Text(
+                    text = if (selectedCount > 0) {
+                        if (deletableCount > 0) "发送到吧唧（$selectedCount）"
+                        else "发送到吧唧（$selectedCount 张）"
+                    } else {
+                        "请选择要发送的图片"
+                    },
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
         }
     }
 }

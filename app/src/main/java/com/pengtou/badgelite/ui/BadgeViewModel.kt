@@ -11,8 +11,10 @@ import com.pengtou.badgelite.data.ai.GenerateResult
 import com.pengtou.badgelite.data.ble.BadgeBleListener
 import com.pengtou.badgelite.data.ble.BadgeBleManager
 import com.pengtou.badgelite.data.cast.WifiCastServer
+import com.pengtou.badgelite.data.image.BadgeFrameStyle
 import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
+import com.pengtou.badgelite.data.storage.ThemeCategory
 import com.pengtou.badgelite.data.update.DownloadResult
 import com.pengtou.badgelite.data.update.UpdateCheckResult
 import com.pengtou.badgelite.protocol.AiProtocol
@@ -24,6 +26,7 @@ import com.pengtou.badgelite.protocol.JpegValidator
 import com.pengtou.badgelite.protocol.NearbyNetwork
 import com.pengtou.badgelite.protocol.PictureMeta
 import com.pengtou.badgelite.protocol.UpdateProtocol
+import com.pengtou.badgelite.ui.theme.WorkBitmapCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +37,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -61,9 +65,14 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     private val _toasts = Channel<String>(Channel.BUFFERED)
     val toasts: Flow<String> = _toasts.receiveAsFlow()
 
+    data class ShareRequest(val file: File, val title: String)
+
     private val _installRequests = Channel<File>(Channel.BUFFERED)
     val installRequests: Flow<File> = _installRequests.receiveAsFlow()
+    private val _shareRequests = Channel<ShareRequest>(Channel.BUFFERED)
+    val shareRequests: Flow<ShareRequest> = _shareRequests.receiveAsFlow()
     private var autoUpdateChecked = false
+    private var cropOriginalBitmap: Bitmap? = null
 
     // Serializes binding/session state touched by off-main BLE callbacks with the main thread.
     private val stateLock = Any()
@@ -275,7 +284,11 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun filteredGalleryIds(): List<Int> {
         val st = _ui.value
-        val base = if (st.filter == 0) LocalWorksLogic.THEME_TITLES.indices.toList() else st.favorites
+        val base = if (st.filter == 0) {
+            LocalWorksLogic.filterThemeIds(st.themeCategory)
+        } else {
+            st.favorites
+        }
         val q = st.query.trim()
         if (q.isEmpty()) return base
         return base.filter { id ->
@@ -284,12 +297,18 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setThemeCategory(category: ThemeCategory) {
+        if (_ui.value.themeCategory != category) {
+            _ui.update { it.copy(themeCategory = category) }
+        }
+    }
+
     // Keep aligned with the branches handled by onBackPress().
     fun hasPendingBack(): Boolean {
         val st = _ui.value
         return st.dialog != null || st.sending || st.castOpen || st.networkPage ||
             st.editSlot > 0 || st.galleryOpen || st.deviceOpen || st.selecting ||
-            st.editingName || st.settingsOpen || st.detail >= 0 || st.tab != 0
+            st.editingName || st.settingsOpen || st.privacyOpen || st.detail >= 0 || st.tab != 0
     }
 
     fun onBackPress(): Boolean {
@@ -308,6 +327,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         if (st.selecting) { endSelection(); return true }
         if (st.editingName) { _ui.update { it.copy(editingName = false) }; return true }
         if (st.settingsOpen) { if (!st.configuring) closeAiConfig(); return true }
+        if (st.privacyOpen) { if (!st.storageBusy) closePrivacyPage(); return true }
         if (st.detail >= 0) { _ui.update { it.copy(detail = -1) }; return true }
         if (st.tab != 0) { goTab(0); return true }
         return false
@@ -317,12 +337,14 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         val st = _ui.value
         if (st.sending) return
         if (st.settingsOpen && st.configuring) return
+        if (st.privacyOpen && st.storageBusy) return
         closeCast()
         endSelection()
         if (st.deviceOpen) closeDevice()
         closeAiConfig()
         _ui.update {
             it.copy(
+                privacyOpen = false,
                 editingName = false,
                 tab = index,
                 detail = -1,
@@ -415,6 +437,18 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         val idx = slots.indexOf(currentSlot).let { if (it < 0) 0 else it }
         val next = slots[(idx + direction + slots.size) % slots.size]
         control("S$next")
+    }
+
+    fun stepLocalPreview(direction: Int) {
+        val st = _ui.value
+        val list = LocalWorksLogic.previewableIds(st.photos)
+        if (list.size < 2) return
+        val idx = list.indexOf(st.current).let { if (it < 0) 0 else it }
+        val nextId = list[(idx + direction + list.size) % list.size]
+        _ui.update { it.copy(current = nextId) }
+        viewModelScope.launch {
+            saveChosenSafely(nextId)
+        }
     }
 
     fun toggleHomeCarousel() {
@@ -1154,6 +1188,92 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun requestBatchDeleteSelected() {
+        val st = _ui.value
+        if (st.operation || st.sending || st.storageBusy) return
+        val themeCount = LocalWorksLogic.THEME_TITLES.size
+        val deletable = st.selected.filter { it >= themeCount && it in st.favorites }
+        if (deletable.isEmpty()) {
+            note("所选图片中没有可删除的自建作品")
+            return
+        }
+        val fallback = if (st.current in deletable) "首页预览将恢复默认主题图。" else ""
+        _ui.update {
+            it.copy(
+                dialog = ConfirmDialogState(
+                    title = "删除 ${deletable.size} 幅自建作品？",
+                    message = "仅删除收藏中的自建裁剪作品，不影响预置主题图和相册原图。$fallback",
+                    confirmLabel = "确认删除",
+                    destructive = true,
+                    onConfirm = { batchDeleteWorks(deletable) }
+                )
+            )
+        }
+    }
+
+    private fun batchDeleteWorks(ids: List<Int>) {
+        if (_ui.value.storageBusy) return
+        _ui.update { it.copy(storageBusy = true) }
+        viewModelScope.launch {
+            try {
+                val removed = worksRepo.deleteWorks(ids)
+                if (removed > 0) {
+                    WorkBitmapCache.clear()
+                    endSelection()
+                    note("已删除 $removed 幅自建作品")
+                } else {
+                    note("未删除任何作品")
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("批量删除失败，请重试")
+            } finally {
+                _ui.update { it.copy(storageBusy = false) }
+            }
+        }
+    }
+
+    fun exportWorkToGallery(id: Int) {
+        val st = _ui.value
+        if (st.exporting || st.sending) return
+        _ui.update { it.copy(exporting = true) }
+        viewModelScope.launch {
+            try {
+                val title = LocalWorksLogic.workTitle(id, _ui.value.workNames)
+                val png = imageProcessor.renderWorkExportPng(id, _ui.value.photos)
+                val ok = imageProcessor.saveToSystemGallery(png, title)
+                note(if (ok) "已保存到系统相册" else "保存失败，请检查存储空间")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("导出图片失败，请重试")
+            } finally {
+                _ui.update { it.copy(exporting = false) }
+            }
+        }
+    }
+
+    fun shareWorkImage(id: Int) {
+        val st = _ui.value
+        if (st.exporting || st.sending) return
+        _ui.update { it.copy(exporting = true) }
+        viewModelScope.launch {
+            try {
+                val title = LocalWorksLogic.workTitle(id, _ui.value.workNames)
+                val png = imageProcessor.renderWorkExportPng(id, _ui.value.photos)
+                val file = imageProcessor.writeSharePng(png, title)
+                _shareRequests.trySend(ShareRequest(file = file, title = title))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("准备分享图片失败，请重试")
+            } finally {
+                _ui.update { it.copy(exporting = false) }
+            }
+        }
+    }
+
     fun requestDeleteWork(id: Int) {
         if (id < LocalWorksLogic.THEME_TITLES.size || id !in _ui.value.favorites) return
         val fallback = if (_ui.value.current == id) "首页将恢复默认主题图。" else ""
@@ -1498,6 +1618,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 loaded = bmp
                 if (gen != cropGeneration.get()) return@launch
                 val ratio = bmp.width.toFloat() / bmp.height.toFloat()
+                cropOriginalBitmap = bmp
                 _ui.update {
                     it.copy(
                         cropBitmap = bmp,
@@ -1505,7 +1626,9 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         cropZoom = 1f,
                         cropShiftX = 0f,
                         cropShiftY = 0f,
-                        whiteEdge = false
+                        frameStyle = BadgeFrameStyle.NONE,
+                        cropName = "",
+                        cropTransformed = false
                     )
                 }
                 loaded = null
@@ -1529,6 +1652,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 loaded = bmp
                 if (gen != cropGeneration.get()) return@launch
                 val ratio = bmp.width.toFloat() / bmp.height.toFloat()
+                cropOriginalBitmap = bmp
                 _ui.update {
                     it.copy(
                         cropBitmap = bmp,
@@ -1536,7 +1660,9 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         cropZoom = 1f,
                         cropShiftX = 0f,
                         cropShiftY = 0f,
-                        whiteEdge = false
+                        frameStyle = BadgeFrameStyle.NONE,
+                        cropName = "",
+                        cropTransformed = false
                     )
                 }
                 loaded = null
@@ -1555,6 +1681,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         val bmp = _ui.value.generatedBitmap ?: return
         cropGeneration.incrementAndGet()
         val ratio = bmp.width.toFloat() / bmp.height.toFloat()
+        cropOriginalBitmap = bmp
         _ui.update {
             it.copy(
                 cropBitmap = bmp,
@@ -1562,25 +1689,48 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 cropZoom = 1f,
                 cropShiftX = 0f,
                 cropShiftY = 0f,
-                whiteEdge = false,
+                frameStyle = BadgeFrameStyle.NONE,
+                cropName = "",
+                cropTransformed = false,
                 creationMode = 0
             )
         }
     }
 
     fun resetCrop() {
-        _ui.update { it.copy(cropZoom = 1f, cropShiftX = 0f, cropShiftY = 0f) }
+        if (_ui.value.cropBusy) return
+        val orig = cropOriginalBitmap?.takeIf { !it.isRecycled }
+        _ui.update { st ->
+            if (orig != null) {
+                st.copy(
+                    cropBitmap = orig,
+                    cropRatio = orig.width.toFloat() / orig.height.toFloat(),
+                    cropZoom = 1f,
+                    cropShiftX = 0f,
+                    cropShiftY = 0f,
+                    cropTransformed = false
+                )
+            } else {
+                st.copy(cropZoom = 1f, cropShiftX = 0f, cropShiftY = 0f)
+            }
+        }
     }
 
-    fun moveCrop(newX: Float, newY: Float) {
+    fun commitCropTransform(zoom: Float, newX: Float, newY: Float) {
         _ui.update { st ->
-            val dx = (st.cropZoom * max(1f, st.cropRatio) - 1f) / 2f
-            val dy = (st.cropZoom * max(1f, 1f / st.cropRatio) - 1f) / 2f
+            val clampedZoom = zoom.coerceIn(1f, 3f)
+            val dx = (clampedZoom * max(1f, st.cropRatio) - 1f) / 2f
+            val dy = (clampedZoom * max(1f, 1f / st.cropRatio) - 1f) / 2f
             st.copy(
+                cropZoom = clampedZoom,
                 cropShiftX = max(-dx, min(dx, newX)),
                 cropShiftY = max(-dy, min(dy, newY))
             )
         }
+    }
+
+    fun moveCrop(newX: Float, newY: Float) {
+        commitCropTransform(_ui.value.cropZoom, newX, newY)
     }
 
     fun resizeCrop(zoom: Float) {
@@ -1597,11 +1747,63 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun toggleWhiteEdge() {
-        if (!_ui.value.cropBusy) _ui.update { it.copy(whiteEdge = !it.whiteEdge) }
+    fun rotateCrop90() {
+        transformCurrentCrop(rotateDegrees = 90f, flipHorizontal = false)
     }
 
-    fun saveCroppedWork() {
+    fun flipCropHorizontal() {
+        transformCurrentCrop(rotateDegrees = 0f, flipHorizontal = true)
+    }
+
+    private fun transformCurrentCrop(rotateDegrees: Float, flipHorizontal: Boolean) {
+        val st = _ui.value
+        val src = st.cropBitmap ?: return
+        if (st.cropBusy || src.isRecycled) return
+        val gen = cropGeneration.get()
+        _ui.update { it.copy(cropBusy = true) }
+        viewModelScope.launch {
+            var transformed: Bitmap? = null
+            try {
+                val out = imageProcessor.transformBitmap(
+                    source = src,
+                    rotateDegrees = rotateDegrees,
+                    flipHorizontal = flipHorizontal
+                )
+                transformed = out
+                if (gen != cropGeneration.get()) return@launch
+                val newRatio = out.width.toFloat() / out.height.toFloat()
+                _ui.update { cur ->
+                    val dx = (cur.cropZoom * max(1f, newRatio) - 1f) / 2f
+                    val dy = (cur.cropZoom * max(1f, 1f / newRatio) - 1f) / 2f
+                    cur.copy(
+                        cropBitmap = out,
+                        cropRatio = newRatio,
+                        cropShiftX = max(-dx, min(dx, cur.cropShiftX)),
+                        cropShiftY = max(-dy, min(dy, cur.cropShiftY)),
+                        cropTransformed = true
+                    )
+                }
+                transformed = null
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (gen == cropGeneration.get()) note("图片变换失败，请重试")
+            } finally {
+                transformed?.let { if (!it.isRecycled) it.recycle() }
+                _ui.update { it.copy(cropBusy = false) }
+            }
+        }
+    }
+
+    fun setFrameStyle(style: BadgeFrameStyle) {
+        if (!_ui.value.cropBusy) _ui.update { it.copy(frameStyle = style) }
+    }
+
+    fun updateCropName(value: String) {
+        if (!_ui.value.cropBusy) _ui.update { it.copy(cropName = value.take(24)) }
+    }
+
+    fun saveCroppedWork(sendImmediately: Boolean = false) {
         val st = _ui.value
         val src = st.cropBitmap ?: return
         if (st.cropBusy) return
@@ -1614,12 +1816,35 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     ratio = st.cropRatio,
                     shiftX = st.cropShiftX,
                     shiftY = st.cropShiftY,
-                    whiteEdge = st.whiteEdge
+                    frameStyle = st.frameStyle
                 )
-                worksRepo.addWorkPng(png)
-                _ui.update { it.copy(filter = 1) }
-                goTab(1)
-                note("已保存到我的收藏")
+                val createdId = worksRepo.addWorkPng(png, st.cropName)
+                val persisted = worksRepo.stateFlow.first()
+                _ui.update { cur ->
+                    cur.copy(
+                        photos = persisted.photos,
+                        workNames = persisted.workNames,
+                        favorites = if (favoritePending > 0) cur.favorites else persisted.favorites,
+                        cropName = "",
+                        filter = 1
+                    )
+                }
+                if (sendImmediately) {
+                    _ui.update {
+                        it.copy(
+                            tab = 1,
+                            detail = createdId,
+                            query = "",
+                            selecting = false,
+                            selected = emptyList()
+                        )
+                    }
+                    note("已保存，正在准备发送到吧唧")
+                    chooseSlotAndSend(createdId)
+                } else {
+                    goTab(1)
+                    note("已保存到我的收藏")
+                }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -1770,6 +1995,118 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openPrivacyPage() {
+        _ui.update { it.copy(privacyOpen = true) }
+        refreshStorageStats()
+    }
+
+    fun closePrivacyPage() {
+        if (_ui.value.storageBusy) return
+        _ui.update { it.copy(privacyOpen = false) }
+    }
+
+    fun refreshStorageStats() {
+        viewModelScope.launch {
+            try {
+                val stats = worksRepo.computeStorageStats(galleryCache, updatesDir())
+                _ui.update { it.copy(storageStats = stats) }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Ignore read failure; keep previous stats snapshot.
+            }
+        }
+    }
+
+    fun requestClearCache() {
+        val st = _ui.value
+        if (st.storageBusy || st.operation || st.sending) return
+        if (st.updateDownloading) {
+            note("正在下载更新，请稍后再清理")
+            return
+        }
+        if (st.storageStats.clearableCacheBytes <= 0L) {
+            note("暂无可清理缓存")
+            return
+        }
+        _ui.update {
+            it.copy(
+                dialog = ConfirmDialogState(
+                    title = "清理本机缓存？",
+                    message = "将清理设备预览图缓存与已下载的安装包，不影响自建作品和设备配对。",
+                    confirmLabel = "确认清理",
+                    destructive = false,
+                    onConfirm = { clearLocalCache() }
+                )
+            )
+        }
+    }
+
+    private fun clearLocalCache() {
+        val st = _ui.value
+        if (st.storageBusy || st.updateDownloading) return
+        _ui.update { it.copy(storageBusy = true) }
+        viewModelScope.launch {
+            try {
+                galleryCache.clearAll()
+                worksRepo.clearUpdateCache(updatesDir())
+                loadedSlot = 0
+                val stats = worksRepo.computeStorageStats(galleryCache, updatesDir())
+                _ui.update { it.copy(previews = emptyMap(), storageStats = stats) }
+                note("缓存已清理")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("清理缓存失败，请重试")
+            } finally {
+                _ui.update { it.copy(storageBusy = false) }
+            }
+        }
+    }
+
+    fun requestClearAllWorks() {
+        val st = _ui.value
+        if (st.storageBusy || st.operation || st.sending || st.cropBusy) return
+        val hasWorks = st.storageStats.workCount > 0 || st.photos.any { it.isNotEmpty() }
+        if (!hasWorks) {
+            note("暂无自建作品")
+            return
+        }
+        _ui.update {
+            it.copy(
+                dialog = ConfirmDialogState(
+                    title = "清空全部自建作品？",
+                    message = "将删除从相册裁剪和 AI 保存的全部本机作品且无法恢复，不影响预置主题图库与已收藏的主题图。",
+                    confirmLabel = "确认清空",
+                    destructive = true,
+                    onConfirm = { clearAllWorks() }
+                )
+            )
+        }
+    }
+
+    private fun clearAllWorks() {
+        if (_ui.value.storageBusy) return
+        _ui.update { it.copy(storageBusy = true) }
+        viewModelScope.launch {
+            try {
+                worksRepo.clearAllUserWorks()
+                WorkBitmapCache.clear()
+                val stats = worksRepo.computeStorageStats(galleryCache, updatesDir())
+                _ui.update { it.copy(storageStats = stats) }
+                note("已清空自建作品")
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                note("清空失败，请重试")
+            } finally {
+                _ui.update { it.copy(storageBusy = false) }
+            }
+        }
+    }
+
+    private fun updatesDir(): File = File(container.appContext.filesDir, "updates")
+
     fun checkUpdate(manual: Boolean = true) {
         val st = _ui.value
         if (st.updateChecking || st.updateDownloading) return
@@ -1836,7 +2173,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(updateDownloading = true, updateProgress = 0) }
         viewModelScope.launch {
             try {
-                val dir = File(container.appContext.filesDir, "updates")
+                val dir = updatesDir()
                 val dest = File(dir, "badge-update.apk")
                 when (val res = updateClient.download(url, dest) { percent ->
                     _ui.update { cur ->

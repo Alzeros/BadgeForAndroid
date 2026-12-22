@@ -45,6 +45,24 @@ enum class AppThemeMode(val storageKey: String, val label: String) {
     }
 }
 
+data class LocalStorageStats(
+    val workCount: Int = 0,
+    val worksBytes: Long = 0L,
+    val previewCacheCount: Int = 0,
+    val previewCacheBytes: Long = 0L,
+    val updateCacheBytes: Long = 0L
+) {
+    val clearableCacheBytes: Long get() = previewCacheBytes + updateCacheBytes
+    val totalBytes: Long get() = worksBytes + previewCacheBytes + updateCacheBytes
+}
+
+enum class ThemeCategory(val label: String) {
+    ALL("全部"),
+    ANIME("角色"),
+    SCENERY("光影氛围"),
+    GRAPHIC("创意图案")
+}
+
 data class PersistedAppState(
     val chosen: Int = 0,
     val favorites: List<Int> = emptyList(),
@@ -85,6 +103,30 @@ object LocalWorksLogic {
 
     /** 新增预置图之前的历史主题数量；旧版本用户作品 ID 从该值开始编号。 */
     const val LEGACY_THEME_COUNT = 12
+
+    fun themeCategoryOf(id: Int): ThemeCategory = when (id) {
+        in 0 until LEGACY_THEME_COUNT -> ThemeCategory.ANIME
+        in LEGACY_THEME_COUNT..18 -> ThemeCategory.SCENERY
+        in 19 until THEME_TITLES.size -> ThemeCategory.GRAPHIC
+        else -> ThemeCategory.ALL
+    }
+
+    fun filterThemeIds(category: ThemeCategory): List<Int> = when (category) {
+        ThemeCategory.ALL -> THEME_TITLES.indices.toList()
+        else -> THEME_TITLES.indices.filter { themeCategoryOf(it) == category }
+    }
+
+    /** 首页本地预览可滑动切换的作品列表：全部预置图 + 有效自建作品。 */
+    fun previewableIds(photos: List<String>): List<Int> {
+        val result = ArrayList<Int>(THEME_TITLES.size + photos.size)
+        for (i in THEME_TITLES.indices) result.add(i)
+        photos.forEachIndexed { idx, filename ->
+            if (isValidWorkFilename(filename)) {
+                result.add(THEME_TITLES.size + idx)
+            }
+        }
+        return result
+    }
 
     data class MigratedThemeRefs(
         val chosen: Int,
@@ -246,8 +288,9 @@ class LocalWorksRepository internal constructor(
         return File(filesDir, filename)
     }
 
-    suspend fun addWorkPng(pngBytes: ByteArray): Int = workMutex.withLock {
+    suspend fun addWorkPng(pngBytes: ByteArray, customName: String = ""): Int = workMutex.withLock {
         require(pngBytes.isNotEmpty()) { "PNG data must not be empty" }
+        val trimmedName = customName.trim().take(24)
         val filename = withContext(Dispatchers.IO) {
             if (!filesDir.exists() && !filesDir.mkdirs()) {
                 throw IOException("Cannot create filesDir")
@@ -291,9 +334,16 @@ class LocalWorksRepository internal constructor(
             withContext(NonCancellable) {
                 dataStore.edit { prefs ->
                     val photos = parseStringList(prefs[KEY_PHOTOS]).toMutableList()
-                    createdId = LocalWorksLogic.THEME_TITLES.size + photos.size
+                    val slotIndex = photos.size
+                    createdId = LocalWorksLogic.THEME_TITLES.size + slotIndex
                     photos.add(filename)
                     prefs[KEY_PHOTOS] = json.encodeToString(photos)
+                    if (trimmedName.isNotEmpty()) {
+                        val names = parseStringList(prefs[KEY_WORK_NAMES]).toMutableList()
+                        while (names.size <= slotIndex) names.add("")
+                        names[slotIndex] = trimmedName
+                        prefs[KEY_WORK_NAMES] = json.encodeToString(names)
+                    }
                     val favs = parseIntList(prefs[KEY_FAVORITES]).filter { it != createdId }
                     prefs[KEY_FAVORITES] = json.encodeToString(listOf(createdId) + favs)
                 }
@@ -367,6 +417,126 @@ class LocalWorksRepository internal constructor(
             }
         }
         true
+    }
+
+    /** 批量删除用户自建作品（忽略预置图与无效编号），返回实际删除数量。 */
+    suspend fun deleteWorks(ids: List<Int>): Int = workMutex.withLock {
+        val themeCount = LocalWorksLogic.THEME_TITLES.size
+        val targets = ids.distinct().filter { it >= themeCount }
+        if (targets.isEmpty()) return@withLock 0
+        val snapshot = stateFlow.first()
+        val deletedIds = mutableSetOf<Int>()
+
+        for (id in targets) {
+            if (id !in snapshot.favorites) continue
+            val filename = snapshot.photos.getOrNull(id - themeCount)
+            if (!LocalWorksLogic.isValidWorkFilename(filename)) continue
+            val file = workFile(filename!!) ?: continue
+            val ok = withContext(Dispatchers.IO) {
+                try {
+                    if (file.exists()) file.delete() else true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            if (ok) deletedIds.add(id)
+        }
+        if (deletedIds.isEmpty()) return@withLock 0
+
+        withContext(NonCancellable) {
+            dataStore.edit { prefs ->
+                var updatedPhotos = parseStringList(prefs[KEY_PHOTOS])
+                var updatedNames = parseStringList(prefs[KEY_WORK_NAMES])
+                for (id in deletedIds) {
+                    updatedPhotos = LocalWorksLogic.markDeletedSlot(updatedPhotos, id)
+                    updatedNames = LocalWorksLogic.markDeletedSlot(updatedNames, id)
+                }
+                prefs[KEY_PHOTOS] = json.encodeToString(updatedPhotos)
+                prefs[KEY_WORK_NAMES] = json.encodeToString(updatedNames)
+                val currentFavs = parseIntList(prefs[KEY_FAVORITES])
+                prefs[KEY_FAVORITES] = json.encodeToString(currentFavs.filter { it !in deletedIds })
+                if ((prefs[KEY_CHOSEN] ?: 0) in deletedIds) {
+                    prefs[KEY_CHOSEN] = 0
+                }
+            }
+        }
+        deletedIds.size
+    }
+
+    suspend fun computeStorageStats(
+        galleryCache: GalleryCache,
+        updatesDir: File
+    ): LocalStorageStats = withContext(Dispatchers.IO) {
+        val snapshot = stateFlow.first()
+        var workCount = 0
+        var worksBytes = 0L
+        for (filename in snapshot.photos) {
+            val file = workFile(filename) ?: continue
+            if (file.isFile) {
+                workCount++
+                worksBytes += file.length().coerceAtLeast(0L)
+            }
+        }
+        val (previewCount, previewBytes) = galleryCache.cacheStatsSync()
+        var updateBytes = 0L
+        if (updatesDir.isDirectory) {
+            updatesDir.listFiles()?.forEach { file ->
+                if (file.isFile && (file.name.endsWith(".apk") || file.name.endsWith(".tmp"))) {
+                    updateBytes += file.length().coerceAtLeast(0L)
+                }
+            }
+        }
+        LocalStorageStats(
+            workCount = workCount,
+            worksBytes = worksBytes,
+            previewCacheCount = previewCount,
+            previewCacheBytes = previewBytes,
+            updateCacheBytes = updateBytes
+        )
+    }
+
+    suspend fun clearUpdateCache(updatesDir: File): Int = withContext(Dispatchers.IO) {
+        if (!updatesDir.isDirectory) return@withContext 0
+        var removed = 0
+        updatesDir.listFiles()?.forEach { file ->
+            if (file.isFile && (file.name.endsWith(".apk") || file.name.endsWith(".tmp"))) {
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    removed++
+                }
+            }
+        }
+        removed
+    }
+
+    /**
+     * 清空所有用户自建作品（相册裁剪 / AI 保存），保留预置主题图库与已收藏的主题图。
+     */
+    suspend fun clearAllUserWorks(): Int = workMutex.withLock {
+        val snapshot = stateFlow.first()
+        val themeCount = LocalWorksLogic.THEME_TITLES.size
+        var removed = 0
+        withContext(Dispatchers.IO) {
+            for (filename in snapshot.photos) {
+                val file = workFile(filename) ?: continue
+                if (file.isFile && runCatching { file.delete() }.getOrDefault(false)) {
+                    removed++
+                }
+            }
+        }
+        withContext(NonCancellable) {
+            dataStore.edit { prefs ->
+                prefs[KEY_PHOTOS] = json.encodeToString(emptyList<String>())
+                prefs[KEY_WORK_NAMES] = json.encodeToString(emptyList<String>())
+                val keptFavs = parseIntList(prefs[KEY_FAVORITES]).filter { it in 0 until themeCount }
+                prefs[KEY_FAVORITES] = json.encodeToString(keptFavs)
+                if ((prefs[KEY_CHOSEN] ?: 0) >= themeCount) {
+                    prefs[KEY_CHOSEN] = 0
+                }
+            }
+        }
+        removed
     }
 
     private fun parseIntList(raw: String?): List<Int> {

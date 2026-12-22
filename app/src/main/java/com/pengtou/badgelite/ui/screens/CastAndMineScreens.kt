@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -37,6 +38,7 @@ import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
+import com.pengtou.badgelite.ui.formatStorageSize
 import com.pengtou.badgelite.ui.theme.BackLinkButton
 import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.BadgeTextField
@@ -188,7 +190,7 @@ fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
     }
 
     SettingRow("家长守护", "未接入") { vm.note("内容审核与使用时段尚未接入") }
-    SettingRow("隐私设置", "本机存储") { vm.note("照片只在本机裁剪，不上传至网络") }
+    SettingRow("隐私与数据", "本机存储") { vm.openPrivacyPage() }
     val updateValue = when {
         state.updateChecking -> "检查中…"
         state.updateDownloading -> "下载中 ${state.updateProgress}%"
@@ -210,4 +212,169 @@ fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
             .fillMaxWidth()
             .padding(top = 18.dp, bottom = 8.dp)
     )
+}
+
+@Composable
+fun ColumnScope.PrivacyDataScreen(
+    state: BadgeUiState,
+    vm: BadgeViewModel,
+    onOpenAppSettings: () -> Unit
+) {
+    val stats = state.storageStats
+    val busy = state.storageBusy || state.operation || state.sending
+    val cardShape = RoundedCornerShape(14.dp)
+
+    Box(modifier = Modifier.fillMaxWidth()) {
+        BackLinkButton(enabled = !state.storageBusy) { vm.closePrivacyPage() }
+    }
+    Text(
+        text = "隐私与数据",
+        fontSize = 26.sp,
+        fontWeight = FontWeight.Bold,
+        color = BadgeColors.TextPrimary,
+        modifier = Modifier.align(Alignment.Start)
+    )
+
+    // 本机数据处理说明
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(BadgeColors.Panels)
+            .border(1.dp, BadgeColors.PanelBorder, cardShape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = "数据处理原则",
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = BadgeColors.TextPrimary
+        )
+        PrivacyBullet(
+            title = "相册与本地作品",
+            detail = "所选照片仅在本机裁剪与保存，不上传至服务器。"
+        )
+        PrivacyBullet(
+            title = "AI 生图与密钥",
+            detail = "仅在你主动生成时向自定义接口发送文字描述，密钥由系统硬件密钥库加密保存。"
+        )
+        PrivacyBullet(
+            title = "设备连接与配网",
+            detail = "蓝牙连接与设备网络凭据仅在你的手机与已配对吧唧之间传输。"
+        )
+        PrivacyBullet(
+            title = "版本更新",
+            detail = "仅拉取公开发布的版本号与安装包，不收集账号或设备标识。"
+        )
+    }
+
+    // 本机存储占用明细
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(BadgeColors.Panels)
+            .border(1.dp, BadgeColors.PanelBorder, cardShape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "本机存储占用",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = BadgeColors.TextPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = formatStorageSize(stats.totalBytes),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = BadgeColors.Pink
+            )
+        }
+        StorageStatLine(
+            label = "自建作品",
+            value = "${stats.workCount} 张 · ${formatStorageSize(stats.worksBytes)}"
+        )
+        StorageStatLine(
+            label = "设备预览缓存",
+            value = "${stats.previewCacheCount} 张 · ${formatStorageSize(stats.previewCacheBytes)}"
+        )
+        StorageStatLine(
+            label = "更新安装包",
+            value = formatStorageSize(stats.updateCacheBytes)
+        )
+    }
+
+    SettingRow(
+        label = "清理缓存",
+        value = if (state.storageBusy) "清理中…" else formatStorageSize(stats.clearableCacheBytes),
+        enabled = !busy && !state.updateDownloading
+    ) { vm.requestClearCache() }
+
+    SettingRow(
+        label = "系统权限管理",
+        value = "蓝牙与安装"
+    ) { onOpenAppSettings() }
+
+    SettingRow(
+        label = "清除 AI 服务密钥",
+        value = if (state.configured) "已保存" else "未配置",
+        enabled = state.configured && !state.configuring && !state.generating
+    ) { vm.requestClearAiService() }
+
+    val hasWorks = stats.workCount > 0 || state.photos.any { it.isNotEmpty() }
+    TextButton(
+        enabled = hasWorks && !busy && !state.cropBusy,
+        onClick = { vm.requestClearAllWorks() }
+    ) {
+        Text(
+            text = "清空全部自建作品",
+            color = if (hasWorks && !busy && !state.cropBusy) BadgeColors.Danger else BadgeColors.Muted,
+            fontSize = 15.sp
+        )
+    }
+}
+
+@Composable
+private fun PrivacyBullet(title: String, detail: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = title,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+            color = BadgeColors.TextMain
+        )
+        Text(
+            text = detail,
+            fontSize = 13.sp,
+            color = BadgeColors.Muted,
+            lineHeight = 19.sp
+        )
+    }
+}
+
+@Composable
+private fun StorageStatLine(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            fontSize = 14.sp,
+            color = BadgeColors.Muted,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = value,
+            fontSize = 14.sp,
+            color = BadgeColors.TextMain
+        )
+    }
 }

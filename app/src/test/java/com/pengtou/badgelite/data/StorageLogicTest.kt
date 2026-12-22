@@ -9,6 +9,7 @@ import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.data.storage.GalleryCache
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.data.storage.LocalWorksRepository
+import com.pengtou.badgelite.data.storage.ThemeCategory
 import com.pengtou.badgelite.protocol.BondRef
 import com.pengtou.badgelite.protocol.PictureMeta
 import kotlinx.coroutines.async
@@ -422,6 +423,66 @@ class StorageLogicTest {
     }
 
     @Test
+    fun storageStatsAndClearCachePreserveUserWorksAndThemeFavorites() = runTest {
+        val prefsDir = tmp.newFolder("prefs_privacy")
+        val filesDir = tmp.newFolder("files_privacy")
+        val updatesDir = File(filesDir, "updates").apply { mkdirs() }
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(prefsDir, "badge_prefs_privacy.preferences_pb") }
+        )
+        val repo = LocalWorksRepository(dataStore, filesDir)
+        val cache = GalleryCache(filesDir)
+
+        // 准备：收藏 1 张预置图 + 2 幅自建作品 + 2 张设备预览缓存 + 1 个更新 APK + 1 个密钥文件
+        repo.toggleFavorite(3)
+        val id1 = repo.addWorkPng(ByteArray(100) { 1 })
+        val id2 = repo.addWorkPng(ByteArray(250) { 2 })
+        repo.setChosen(id2)
+
+        val devPrefix = GalleryCache.prefixOf("AA:BB:CC:DD:EE:FF")
+        val preview1 = File(filesDir, "${devPrefix}1_11111111.png").apply { writeBytes(ByteArray(64)) }
+        val previewTmp = File(filesDir, "${devPrefix}2_22222222.png.123.tmp").apply { writeBytes(ByteArray(36)) }
+        val vault = File(filesDir, "badge_ai_vault_v1.bin").apply { writeBytes(ByteArray(48)) }
+        val apk = File(updatesDir, "badge-update.apk").apply { writeBytes(ByteArray(500)) }
+
+        val stats = repo.computeStorageStats(cache, updatesDir)
+        assertEquals(2, stats.workCount)
+        assertEquals(350L, stats.worksBytes)
+        assertEquals(2, stats.previewCacheCount)
+        assertEquals(100L, stats.previewCacheBytes)
+        assertEquals(500L, stats.updateCacheBytes)
+        assertEquals(600L, stats.clearableCacheBytes)
+        assertEquals(950L, stats.totalBytes)
+
+        // 清理缓存只删设备预览缓存与更新安装包，绝不碰用户作品与密钥库
+        assertEquals(2, cache.clearAll())
+        assertEquals(1, repo.clearUpdateCache(updatesDir))
+        assertFalse(preview1.exists())
+        assertFalse(previewTmp.exists())
+        assertFalse(apk.exists())
+        assertTrue(vault.exists())
+
+        val afterCacheClear = repo.computeStorageStats(cache, updatesDir)
+        assertEquals(2, afterCacheClear.workCount)
+        assertEquals(350L, afterCacheClear.worksBytes)
+        assertEquals(0, afterCacheClear.previewCacheCount)
+        assertEquals(0L, afterCacheClear.clearableCacheBytes)
+
+        // 清空自建作品：删除全部 art_*.png，重置 chosen 到 0，保留预置图收藏 3 与密钥库
+        val removedWorks = repo.clearAllUserWorks()
+        assertEquals(2, removedWorks)
+        val afterClearWorks = repo.stateFlow.first()
+        assertEquals(0, afterClearWorks.chosen)
+        assertEquals(listOf(3), afterClearWorks.favorites)
+        assertTrue(afterClearWorks.photos.isEmpty())
+        assertTrue(afterClearWorks.workNames.isEmpty())
+        assertTrue(vault.exists())
+        assertEquals(0, repo.computeStorageStats(cache, updatesDir).workCount)
+        assertTrue(id1 >= LocalWorksLogic.THEME_TITLES.size)
+    }
+
+    @Test
     fun imageProcessorCropBoundsAndSampleSizeMatchHarmonyMath() {
         assertEquals(24, ImageProcessor.THEME_DRAWABLES.size)
         assertEquals(1, ImageProcessor.computeSampleSize(0, 100))
@@ -461,5 +522,70 @@ class StorageLogicTest {
         assertEquals(466f, fallback.right, 0.01f)
         assertEquals(0f, fallback.top, 0.01f)
         assertEquals(466f, fallback.bottom, 0.01f)
+    }
+
+    @Test
+    fun themeCategoryFilteringAndPreviewableIdsCoverAllWorks() {
+        assertEquals((0..23).toList(), LocalWorksLogic.filterThemeIds(ThemeCategory.ALL))
+        assertEquals((0..11).toList(), LocalWorksLogic.filterThemeIds(ThemeCategory.ANIME))
+        assertEquals((12..18).toList(), LocalWorksLogic.filterThemeIds(ThemeCategory.SCENERY))
+        assertEquals((19..23).toList(), LocalWorksLogic.filterThemeIds(ThemeCategory.GRAPHIC))
+        assertEquals(ThemeCategory.ANIME, LocalWorksLogic.themeCategoryOf(0))
+        assertEquals(ThemeCategory.ANIME, LocalWorksLogic.themeCategoryOf(11))
+        assertEquals(ThemeCategory.SCENERY, LocalWorksLogic.themeCategoryOf(12))
+        assertEquals(ThemeCategory.SCENERY, LocalWorksLogic.themeCategoryOf(18))
+        assertEquals(ThemeCategory.GRAPHIC, LocalWorksLogic.themeCategoryOf(19))
+        assertEquals(ThemeCategory.GRAPHIC, LocalWorksLogic.themeCategoryOf(23))
+
+        val previewIds = LocalWorksLogic.previewableIds(listOf("art_1.png", "", "art_3.png"))
+        assertEquals((0..23).toList() + listOf(24, 26), previewIds)
+    }
+
+    @Test
+    fun addWorkWithCustomNameAndBatchDeleteWorks() = runTest {
+        val prefsDir = tmp.newFolder("prefs_batch_del")
+        val filesDir = tmp.newFolder("files_batch_del")
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(prefsDir, "badge_prefs_batch_del.preferences_pb") }
+        )
+        val repo = LocalWorksRepository(dataStore, filesDir)
+
+        repo.toggleFavorite(2)
+        val id1 = repo.addWorkPng(byteArrayOf(1, 2, 3), "  夏日徽章  ")
+        val id2 = repo.addWorkPng(byteArrayOf(4, 5, 6), "")
+        val id3 = repo.addWorkPng(byteArrayOf(7, 8, 9), "保留的作品")
+        repo.setChosen(id1)
+
+        val before = repo.stateFlow.first()
+        assertEquals("夏日徽章", LocalWorksLogic.workTitle(id1, before.workNames))
+        assertEquals("我的作品 2", LocalWorksLogic.workTitle(id2, before.workNames))
+        assertEquals("保留的作品", LocalWorksLogic.workTitle(id3, before.workNames))
+
+        val file1 = repo.workFile(before.photos[0])!!
+        val file2 = repo.workFile(before.photos[1])!!
+        val file3 = repo.workFile(before.photos[2])!!
+
+        // 批量删除包含预置图 2 + 自建 id1/id2（含重复项）-> 只删除 2 幅自建作品，保留预置图收藏 2 与自建 id3
+        val removed = repo.deleteWorks(listOf(2, id1, id2, id1))
+        assertEquals(2, removed)
+        assertFalse(file1.exists())
+        assertFalse(file2.exists())
+        assertTrue(file3.exists())
+
+        val after = repo.stateFlow.first()
+        assertEquals(0, after.chosen)
+        assertEquals(listOf(id3, 2), after.favorites)
+        assertEquals("", after.photos[0])
+        assertEquals("", after.photos[1])
+        assertTrue(LocalWorksLogic.isValidWorkFilename(after.photos[2]))
+        assertEquals("保留的作品", LocalWorksLogic.workTitle(id3, after.workNames))
+    }
+
+    @Test
+    fun imageProcessorSanitizeExportFilenameHandlesSpecialAndBlankInputs() {
+        assertEquals("五条悟_剧场版", ImageProcessor.sanitizeExportFilename("五条悟 / 剧场版"))
+        assertEquals("badge_work", ImageProcessor.sanitizeExportFilename("   /\\:*?   "))
+        assertEquals("a".repeat(40), ImageProcessor.sanitizeExportFilename("a".repeat(60)))
     }
 }

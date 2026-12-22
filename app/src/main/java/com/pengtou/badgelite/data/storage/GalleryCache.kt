@@ -153,6 +153,43 @@ class GalleryCache(private val rootDir: File) {
         pruneSync(device, entries)
     }
 
+    /** 统计本机设备预览图缓存的文件数与总字节数（不含用户自建作品）。 */
+    fun cacheStatsSync(): Pair<Int, Long> {
+        val root = safeRoot ?: return 0 to 0L
+        if (!root.isDirectory) return 0 to 0L
+        var count = 0
+        var bytes = 0L
+        val files = root.listFiles() ?: return 0 to 0L
+        for (file in files) {
+            if (!isPreviewCacheFile(file)) continue
+            count++
+            bytes += file.length().coerceAtLeast(0L)
+        }
+        return count to bytes
+    }
+
+    /** 清除所有设备预览图缓存文件，不触碰用户作品与加密配置。 */
+    suspend fun clearAll(): Int = withContext(Dispatchers.IO) {
+        val root = safeRoot ?: return@withContext 0
+        if (!root.isDirectory) return@withContext 0
+        var removed = 0
+        val files = root.listFiles() ?: return@withContext 0
+        for (file in files) {
+            if (!isPreviewCacheFile(file)) continue
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                removed++
+            }
+        }
+        removed
+    }
+
+    private fun isPreviewCacheFile(file: File): Boolean {
+        val name = file.name
+        if (!name.startsWith(PREFIX_HEAD)) return false
+        if (Files.isSymbolicLink(file.toPath()) || !file.isFile) return false
+        return name.endsWith(".png") || name.endsWith(".tmp")
+    }
+
     companion object {
         private const val MAX_FILE_BYTES = 1024 * 1024
         private const val MAX_EDGE = 466

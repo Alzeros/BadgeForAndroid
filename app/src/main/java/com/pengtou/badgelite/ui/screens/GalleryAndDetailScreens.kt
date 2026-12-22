@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -18,7 +19,9 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -31,12 +34,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
+import com.pengtou.badgelite.data.storage.ThemeCategory
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.theme.BackLinkButton
@@ -107,6 +112,44 @@ fun GalleryGridScreen(
                 selectedIndex = state.filter,
                 onSelect = { vm.setFilter(it) }
             )
+            if (state.filter == 0) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ThemeCategory.entries.forEach { category ->
+                        val active = state.themeCategory == category
+                        val chipShape = RoundedCornerShape(10.dp)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(36.dp)
+                                .clip(chipShape)
+                                .background(if (active) BadgeColors.StyleActive else BadgeColors.Panels)
+                                .border(
+                                    width = 1.dp,
+                                    color = if (active) BadgeColors.StyleActiveBorder else BadgeColors.PanelBorder,
+                                    shape = chipShape
+                                )
+                                .selectable(
+                                    selected = active,
+                                    role = Role.Tab,
+                                    onClick = { vm.setThemeCategory(category) }
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = category.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                color = if (active) BadgeColors.StyleActiveText else BadgeColors.Muted,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
             BadgeTextField(
                 value = state.query,
                 onValueChange = { vm.updateQuery(it) },
@@ -263,6 +306,41 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
     } else {
         PrimaryActionButton("发送到我的吧唧", enabled = !state.operation) { vm.chooseSlotAndSend(id) }
         PrimaryActionButton("万人同频", enabled = !state.operation) { vm.startCast(id) }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Button(
+                onClick = { vm.exportWorkToGallery(id) },
+                enabled = !state.operation && !state.exporting,
+                shape = RoundedCornerShape(12.dp),
+                border = secondaryButtonBorder(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BadgeColors.SecondarySurface,
+                    contentColor = BadgeColors.TextPrimary,
+                    disabledContainerColor = BadgeColors.SecondarySurface.copy(alpha = 0.55f),
+                    disabledContentColor = BadgeColors.Muted
+                ),
+                modifier = Modifier.weight(1f).height(46.dp)
+            ) {
+                Text(if (state.exporting) "导出中…" else "保存到相册", fontSize = 14.sp, maxLines = 1)
+            }
+            Button(
+                onClick = { vm.shareWorkImage(id) },
+                enabled = !state.operation && !state.exporting,
+                shape = RoundedCornerShape(12.dp),
+                border = secondaryButtonBorder(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BadgeColors.SecondarySurface,
+                    contentColor = BadgeColors.TextPrimary,
+                    disabledContainerColor = BadgeColors.SecondarySurface.copy(alpha = 0.55f),
+                    disabledContentColor = BadgeColors.Muted
+                ),
+                modifier = Modifier.weight(1f).height(46.dp)
+            ) {
+                Text("分享图片", fontSize = 14.sp, maxLines = 1)
+            }
+        }
         SettingRow("设为首页预览", "仅手机", enabled = !state.operation) { vm.setHomePreview(id) }
         if (id < themeCount) {
             val isFav = id in state.favorites
