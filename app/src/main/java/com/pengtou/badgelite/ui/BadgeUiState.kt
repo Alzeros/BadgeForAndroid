@@ -5,6 +5,7 @@ import com.pengtou.badgelite.data.image.BadgeFrameStyle
 import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.data.storage.LocalStorageStats
 import com.pengtou.badgelite.data.storage.ThemeCategory
+import com.pengtou.badgelite.protocol.AiGenerateOptions
 import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.protocol.BadgeDevice
 import com.pengtou.badgelite.protocol.BadgeStatus
@@ -111,6 +112,10 @@ data class BadgeUiState(
     val address: String = AiProtocol.DEFAULT_URL,
     val model: String = AiProtocol.DEFAULT_MODEL,
     val draftKey: String = "",
+    val fetchingModels: Boolean = false,
+    val availableModels: List<String> = emptyList(),
+    val modelsHint: String = "",
+    val aiOptions: AiGenerateOptions = AiGenerateOptions(),
     val styleIndex: Int = -1,
     val idea: String = "",
     val generating: Boolean = false,

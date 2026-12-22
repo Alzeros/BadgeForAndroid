@@ -8,17 +8,27 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -28,6 +38,7 @@ import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,6 +57,8 @@ import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SegmentedControl
 import com.pengtou.badgelite.ui.theme.SettingRow
 import com.pengtou.badgelite.ui.theme.WorkCircleImage
+import com.pengtou.badgelite.ui.theme.insetBorder
+import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 
 @Composable
 fun ColumnScope.CastPanelScreen(state: BadgeUiState, vm: BadgeViewModel) {
@@ -77,44 +90,407 @@ fun ColumnScope.CastPanelScreen(state: BadgeUiState, vm: BadgeViewModel) {
 
 @Composable
 fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
+    var showKey by rememberSaveable { mutableStateOf(false) }
+    var modelPickerOpen by rememberSaveable { mutableStateOf(false) }
+    val normalizedEndpoint = remember(state.address) { AiProtocol.endpoint(state.address) }
+    val sameSavedEndpoint = state.configured && normalizedEndpoint.isNotEmpty() && normalizedEndpoint == state.savedUrl
+    val cardShape = RoundedCornerShape(16.dp)
+    val busy = state.configuring || state.fetchingModels
+
     Box(modifier = Modifier.fillMaxWidth()) {
         BackLinkButton(enabled = !state.configuring) { vm.closeAiConfig() }
     }
-    Text("AI 服务设置", fontSize = 26.sp, color = BadgeColors.TextPrimary, modifier = Modifier.align(Alignment.Start))
-    Text("服务地址", color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
-    BadgeTextField(
-        value = state.address,
-        onValueChange = { vm.updateAiAddress(it) },
-        placeholder = "https://www.xsf1.cc/v1"
-    )
-    Text("模型名称", color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
-    BadgeTextField(
-        value = state.model,
-        onValueChange = { vm.updateAiModel(it) },
-        placeholder = AiProtocol.DEFAULT_MODEL
-    )
-    Text("API Key", color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
-    BadgeTextField(
-        value = state.draftKey,
-        onValueChange = { vm.updateAiDraftKey(it) },
-        placeholder = if (state.configured && AiProtocol.endpoint(state.address) == state.savedUrl) "已保存，留空保留原密钥" else "粘贴服务密钥",
-        visualTransformation = PasswordVisualTransformation()
-    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = "AI 服务设置",
+            fontSize = 26.sp,
+            fontWeight = FontWeight.Bold,
+            color = BadgeColors.TextPrimary,
+            modifier = Modifier.weight(1f)
+        )
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (state.configured) BadgeColors.StyleActive else BadgeColors.SecondarySurface)
+                .border(
+                    width = 1.dp,
+                    color = if (state.configured) BadgeColors.StyleActiveBorder else BadgeColors.PanelBorder,
+                    shape = RoundedCornerShape(999.dp)
+                )
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = if (state.configured) "已配置" else "未配置",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (state.configured) BadgeColors.StyleActiveText else BadgeColors.Muted
+            )
+        }
+    }
+
+    // 分组卡片 1：接口与密钥
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(BadgeColors.Panels)
+            .border(1.dp, BadgeColors.PanelBorder, cardShape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "接口与认证",
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = BadgeColors.TextPrimary
+        )
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                text = "服务地址",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = BadgeColors.Muted
+            )
+            BadgeTextField(
+                value = state.address,
+                onValueChange = { vm.updateAiAddress(it) },
+                placeholder = "https://example.com/v1",
+                enabled = !busy,
+                singleLine = false,
+                minLines = 1,
+                maxLines = 3,
+                inset = true
+            )
+            Text(
+                text = when {
+                    state.address.isBlank() -> "填写 OpenAI 兼容 HTTPS 地址，可只填到 /v1"
+                    normalizedEndpoint.isEmpty() -> "地址格式无效，请使用不含参数的 HTTPS 链接"
+                    else -> "生图接口：$normalizedEndpoint"
+                },
+                fontSize = 12.sp,
+                color = if (state.address.isNotBlank() && normalizedEndpoint.isEmpty()) BadgeColors.Danger else BadgeColors.Muted,
+                lineHeight = 17.sp
+            )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "API Key",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = BadgeColors.Muted,
+                    modifier = Modifier.weight(1f)
+                )
+                if (sameSavedEndpoint && state.draftKey.isEmpty()) {
+                    Text(
+                        text = "已加密保存",
+                        fontSize = 12.sp,
+                        color = BadgeColors.Pink
+                    )
+                }
+            }
+            BadgeTextField(
+                value = state.draftKey,
+                onValueChange = { vm.updateAiDraftKey(it) },
+                placeholder = if (sameSavedEndpoint) "留空保留原密钥" else "粘贴服务密钥（sk-...）",
+                enabled = !busy,
+                inset = true,
+                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    TextButton(
+                        enabled = !busy,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        onClick = { showKey = !showKey }
+                    ) {
+                        Text(
+                            text = if (showKey) "隐藏" else "显示",
+                            fontSize = 13.sp,
+                            color = BadgeColors.Pink
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    // 分组卡片 2：生图模型与拉取列表
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(BadgeColors.Panels)
+            .border(1.dp, BadgeColors.PanelBorder, cardShape)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "生图模型",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = BadgeColors.TextPrimary,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = { vm.fetchAiModels() },
+                enabled = !busy && normalizedEndpoint.isNotEmpty(),
+                shape = RoundedCornerShape(10.dp),
+                border = insetBorder(),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BadgeColors.InsetSurface,
+                    contentColor = BadgeColors.Pink,
+                    disabledContainerColor = BadgeColors.InsetSurface.copy(alpha = 0.55f),
+                    disabledContentColor = BadgeColors.Muted
+                ),
+                modifier = Modifier.height(34.dp)
+            ) {
+                Text(
+                    text = if (state.fetchingModels) "获取中…" else "获取模型",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+
+        BadgeTextField(
+            value = state.model,
+            onValueChange = { vm.updateAiModel(it) },
+            placeholder = AiProtocol.DEFAULT_MODEL,
+            enabled = !state.configuring,
+            inset = true
+        )
+
+        if (state.modelsHint.isNotEmpty()) {
+            Text(
+                text = state.modelsHint,
+                fontSize = 12.sp,
+                color = if (state.availableModels.isNotEmpty()) BadgeColors.Pink else BadgeColors.Muted,
+                lineHeight = 18.sp
+            )
+        }
+
+        if (state.availableModels.isNotEmpty()) {
+            val previewModels = remember(state.availableModels) { state.availableModels.take(6) }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                previewModels.forEach { modelId ->
+                    val selected = state.model.trim() == modelId
+                    val itemShape = RoundedCornerShape(10.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(itemShape)
+                            .background(if (selected) BadgeColors.StyleActive else BadgeColors.InsetSurface)
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) BadgeColors.StyleActiveBorder else BadgeColors.InsetBorder,
+                                shape = itemShape
+                            )
+                            .clickable(enabled = !state.configuring) { vm.selectAiModel(modelId) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = modelId,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) BadgeColors.StyleActiveText else BadgeColors.TextMain,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (AiProtocol.isLikelyImageModel(modelId)) {
+                            Text(
+                                text = "生图",
+                                fontSize = 11.sp,
+                                color = BadgeColors.Pink
+                            )
+                        }
+                        if (selected) {
+                            Text(
+                                text = "✓",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = BadgeColors.Pink
+                            )
+                        }
+                    }
+                }
+                if (state.availableModels.size > previewModels.size) {
+                    TextButton(
+                        enabled = !busy,
+                        onClick = { modelPickerOpen = true },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text(
+                            text = "查看全部 ${state.availableModels.size} 个模型并搜索 ›",
+                            fontSize = 13.sp,
+                            color = BadgeColors.Pink
+                        )
+                    }
+                }
+            }
+        }
+    }
+
     Text(
-        text = "仅填写可信的 HTTPS 生图接口，需返回 b64_json。密钥保存在本机安全存储中，更换地址需重新填写。",
+        text = "支持标准 OpenAI 兼容 HTTPS 生图接口（b64_json 或 HTTPS 图片链接）。密钥仅加密保存在本机，更换服务地址后需重新填写。",
         color = BadgeColors.Muted,
-        fontSize = 13.sp,
-        lineHeight = 21.sp,
-        modifier = Modifier.align(Alignment.Start)
+        fontSize = 12.sp,
+        lineHeight = 19.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp)
     )
-    PrimaryActionButton(if (state.configuring) "保存中…" else "保存设置", enabled = !state.configuring) {
+
+    PrimaryActionButton(
+        label = if (state.configuring) "保存中…" else "保存设置",
+        enabled = !busy
+    ) {
         vm.applyAiConfig()
     }
     if (state.configured) {
-        TextButton(enabled = !state.configuring, onClick = { vm.requestClearAiService() }) {
-            Text("清除本机配置", color = BadgeColors.Pink)
+        TextButton(enabled = !busy, onClick = { vm.requestClearAiService() }) {
+            Text("清除本机配置", color = BadgeColors.Danger)
         }
     }
+
+    // 模型列表被清空（重新拉取失败 / 更换地址）时同步收起弹窗，
+    // 否则下次拿到任何非空列表都会让弹窗自己冒出来。
+    LaunchedEffect(state.availableModels.isEmpty()) {
+        if (state.availableModels.isEmpty()) modelPickerOpen = false
+    }
+
+    if (modelPickerOpen && state.availableModels.isNotEmpty()) {
+        AiModelPickerDialog(
+            models = state.availableModels,
+            currentModel = state.model.trim(),
+            onSelect = {
+                vm.selectAiModel(it)
+                modelPickerOpen = false
+            },
+            onDismiss = { modelPickerOpen = false }
+        )
+    }
+}
+
+@Composable
+private fun AiModelPickerDialog(
+    models: List<String>,
+    currentModel: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var search by remember { mutableStateOf("") }
+    val imageOnlyCount = remember(models) { models.count { AiProtocol.isLikelyImageModel(it) } }
+    var imageOnly by remember(models) { mutableStateOf(imageOnlyCount > 0) }
+
+    val filtered = remember(models, search, imageOnly) {
+        val kw = search.trim().lowercase()
+        models.filter { id ->
+            val passType = !imageOnly || AiProtocol.isLikelyImageModel(id)
+            val passSearch = kw.isEmpty() || id.lowercase().contains(kw)
+            passType && passSearch
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = BadgeColors.Panels,
+        titleContentColor = BadgeColors.TextPrimary,
+        textContentColor = BadgeColors.TextMain,
+        title = {
+            Text(
+                text = "选择生图模型（${models.size}）",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                BadgeTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    placeholder = "搜索模型名称",
+                    inset = true
+                )
+                if (imageOnlyCount in 1 until models.size) {
+                    SegmentedControl(
+                        labels = listOf("推荐生图 ($imageOnlyCount)", "全部 (${models.size})"),
+                        selectedIndex = if (imageOnly) 0 else 1,
+                        onSelect = { imageOnly = (it == 0) },
+                        inset = true
+                    )
+                }
+                if (filtered.isEmpty()) {
+                    Text(
+                        text = "没有匹配的模型",
+                        fontSize = 14.sp,
+                        color = BadgeColors.Muted,
+                        modifier = Modifier.padding(vertical = 18.dp)
+                    )
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 300.dp)
+                    ) {
+                        items(filtered, key = { it }) { modelId ->
+                            val active = modelId == currentModel
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelect(modelId) }
+                                    .padding(vertical = 11.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = modelId,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (active) BadgeColors.Pink else BadgeColors.TextMain,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (AiProtocol.isLikelyImageModel(modelId)) {
+                                    Text("生图", fontSize = 11.sp, color = BadgeColors.Pink)
+                                }
+                                if (active) {
+                                    Text("✓", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = BadgeColors.Pink)
+                                }
+                            }
+                            HorizontalDivider(color = BadgeColors.InsetBorder.copy(alpha = 0.5f))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭", color = BadgeColors.Muted)
+            }
+        }
+    )
 }
 
 @Composable

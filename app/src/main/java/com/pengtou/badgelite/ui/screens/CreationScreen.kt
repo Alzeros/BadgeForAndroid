@@ -4,6 +4,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -11,6 +12,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -34,8 +36,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -53,11 +57,17 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pengtou.badgelite.R
 import com.pengtou.badgelite.data.image.BadgeFrameStyle
+import com.pengtou.badgelite.protocol.AiGenerateOptions
+import com.pengtou.badgelite.protocol.AiImageQuality
+import com.pengtou.badgelite.protocol.AiImageShape
+import com.pengtou.badgelite.protocol.AiImageSize
 import com.pengtou.badgelite.protocol.AiProtocol
+import com.pengtou.badgelite.protocol.AiWatermarkMode
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.theme.BadgeColors
@@ -367,6 +377,43 @@ fun ColumnScope.CreationScreen(
             }
         }
     } else {
+        var paramsExpanded by rememberSaveable { mutableStateOf(false) }
+        val options = state.aiOptions
+
+        // 当前模型快捷状态栏
+        val barShape = RoundedCornerShape(12.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(barShape)
+                .background(BadgeColors.Panels)
+                .border(1.dp, BadgeColors.PanelBorder, barShape)
+                .clickable(enabled = !state.generating && !state.configuring) { vm.showAiConfig() }
+                .padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = if (state.configured) "当前模型" else "AI 服务",
+                fontSize = 13.sp,
+                color = BadgeColors.Muted
+            )
+            Text(
+                text = if (state.configured) state.model.ifBlank { AiProtocol.DEFAULT_MODEL } else "未配置，点击设置",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (state.configured) BadgeColors.TextPrimary else BadgeColors.Pink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = if (state.configured) "设置 ›" else "去配置 ›",
+                fontSize = 13.sp,
+                color = BadgeColors.Pink
+            )
+        }
+
         BadgeTextField(
             value = state.idea,
             onValueChange = { vm.updateIdea(it) },
@@ -386,7 +433,7 @@ fun ColumnScope.CreationScreen(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
+                        .height(44.dp)
                         .clip(chipShape)
                         .background(if (active) BadgeColors.StyleActive else BadgeColors.Panels)
                         .border(
@@ -411,6 +458,18 @@ fun ColumnScope.CreationScreen(
                 }
             }
         }
+
+        AiGenerateParamsCard(
+            options = options,
+            expanded = paramsExpanded,
+            enabled = !state.generating,
+            onToggleExpand = { paramsExpanded = !paramsExpanded },
+            onSelectSize = { vm.setAiImageSize(it) },
+            onSelectShape = { vm.setAiImageShape(it) },
+            onSelectWatermark = { vm.setAiWatermarkMode(it) },
+            onSelectQuality = { vm.setAiImageQuality(it) }
+        )
+
         PrimaryActionButton(
             label = when {
                 state.generating -> "生成中…"
@@ -420,7 +479,7 @@ fun ColumnScope.CreationScreen(
             enabled = !state.generating
         ) { vm.generateAiImage() }
         Text(
-            text = "风格可选 · 每次生成 1 张，可能扣费。仅发送文字描述。",
+            text = "风格与参数可选 · 每次生成 1 张，可能扣费。仅发送文字描述与所选参数。",
             fontSize = 13.sp,
             color = BadgeColors.Muted,
             lineHeight = 21.sp
@@ -441,6 +500,202 @@ fun ColumnScope.CreationScreen(
             )
             PrimaryActionButton("调整圆框并收藏") { vm.useGeneratedForCrop() }
         }
+    }
+}
+
+@Composable
+private fun AiGenerateParamsCard(
+    options: AiGenerateOptions,
+    expanded: Boolean,
+    enabled: Boolean,
+    onToggleExpand: () -> Unit,
+    onSelectSize: (AiImageSize) -> Unit,
+    onSelectShape: (AiImageShape) -> Unit,
+    onSelectWatermark: (AiWatermarkMode) -> Unit,
+    onSelectQuality: (AiImageQuality) -> Unit
+) {
+    val cardShape = RoundedCornerShape(14.dp)
+    val summary = buildString {
+        append(options.size.shortLabel)
+        append(" · ")
+        append(options.shape.label)
+        if (options.watermark != AiWatermarkMode.DEFAULT) {
+            append(" · ")
+            append(options.watermark.label)
+        }
+        if (options.quality != AiImageQuality.AUTO) {
+            append(" · ")
+            append(options.quality.label)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(BadgeColors.Panels)
+            .border(1.dp, BadgeColors.PanelBorder, cardShape)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = enabled, onClick = onToggleExpand),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "生图参数",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = BadgeColors.TextPrimary
+            )
+            Text(
+                text = summary,
+                fontSize = 12.sp,
+                color = BadgeColors.Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = if (expanded) "收起" else "展开",
+                fontSize = 13.sp,
+                color = BadgeColors.Pink
+            )
+        }
+
+        if (expanded) {
+            // 分辨率（2 行 × 3 列）
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("分辨率", fontSize = 12.sp, color = BadgeColors.Muted)
+                val sizeRows = AiImageSize.entries.chunked(3)
+                sizeRows.forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        rowItems.forEach { size ->
+                            ParamOptionChip(
+                                label = size.shortLabel,
+                                selected = options.size == size,
+                                enabled = enabled,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onSelectSize(size) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 构图形状（2 行 × 2 列）
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("构图形状", fontSize = 12.sp, color = BadgeColors.Muted)
+                val shapeRows = AiImageShape.entries.chunked(2)
+                shapeRows.forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        rowItems.forEach { shape ->
+                            ParamOptionChip(
+                                label = shape.label,
+                                selected = options.shape == shape,
+                                enabled = enabled,
+                                modifier = Modifier.weight(1f),
+                                onClick = { onSelectShape(shape) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 水印控制
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("水印控制", fontSize = 12.sp, color = BadgeColors.Muted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AiWatermarkMode.entries.forEach { mode ->
+                        ParamOptionChip(
+                            label = mode.label,
+                            selected = options.watermark == mode,
+                            enabled = enabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onSelectWatermark(mode) }
+                        )
+                    }
+                }
+            }
+
+            // 画质
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("画面质量", fontSize = 12.sp, color = BadgeColors.Muted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AiImageQuality.entries.forEach { quality ->
+                        ParamOptionChip(
+                            label = quality.label,
+                            selected = options.quality == quality,
+                            enabled = enabled,
+                            modifier = Modifier.weight(1f),
+                            onClick = { onSelectQuality(quality) }
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "“默认”不额外传递该字段以兼容所有接口；若部分服务商报参数不支持，生成时会自动降级重试。",
+                fontSize = 11.sp,
+                color = BadgeColors.Muted,
+                lineHeight = 16.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun ParamOptionChip(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .clip(shape)
+            // 该选项框嵌在「生图参数」卡片内，未选中态必须使用卡片内嵌色，
+            // 否则深色模式下会与卡片背景同色而完全看不见。
+            .background(if (selected) BadgeColors.StyleActive else BadgeColors.InsetSurface)
+            .border(
+                width = 1.dp,
+                color = if (selected) BadgeColors.StyleActiveBorder else BadgeColors.InsetBorder,
+                shape = shape
+            )
+            .selectable(
+                selected = selected,
+                enabled = enabled,
+                role = Role.RadioButton,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            color = if (selected) BadgeColors.StyleActiveText else BadgeColors.Muted,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }
 

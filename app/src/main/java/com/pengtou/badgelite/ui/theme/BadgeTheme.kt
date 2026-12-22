@@ -68,6 +68,8 @@ data class BadgePalette(
     val barBorder: Color,
     val panels: Color,
     val panelBorder: Color,
+    val insetSurface: Color,
+    val insetBorder: Color,
     val card: Color,
     val secondarySurface: Color,
     val secondaryBorder: Color,
@@ -98,6 +100,9 @@ val DarkBadgePalette = BadgePalette(
     barBorder = Color.Transparent,
     panels = Color(0xFF241F2B),
     panelBorder = Color.Transparent,
+    // 卡片内嵌控件：比卡片更深并带可见描边，避免与卡片同色导致输入框/选项框边界消失。
+    insetSurface = Color(0xFF17141C),
+    insetBorder = Color(0xFF3A3144),
     card = Color(0xFF1C1922),
     secondarySurface = Color(0xFF241F2B),
     secondaryBorder = Color.Transparent,
@@ -133,6 +138,8 @@ val LightBadgePalette = BadgePalette(
     barBorder = Color(0xFFEDE1E9),
     panels = Color(0xFFFFFFFF),
     panelBorder = Color(0xFFEBE0E9),
+    insetSurface = Color(0xFFF8F3F6),
+    insetBorder = Color(0xFFEBE0E9),
     card = Color(0xFFFFFFFF),
     secondarySurface = Color(0xFFFCEEF3),
     secondaryBorder = Color(0xFFF0D4DF),
@@ -176,6 +183,10 @@ object BadgeColors {
         @Composable @ReadOnlyComposable get() = LocalBadgePalette.current.panels
     val PanelBorder: Color
         @Composable @ReadOnlyComposable get() = LocalBadgePalette.current.panelBorder
+    val InsetSurface: Color
+        @Composable @ReadOnlyComposable get() = LocalBadgePalette.current.insetSurface
+    val InsetBorder: Color
+        @Composable @ReadOnlyComposable get() = LocalBadgePalette.current.insetBorder
     val Card: Color
         @Composable @ReadOnlyComposable get() = LocalBadgePalette.current.card
     val SecondarySurface: Color
@@ -227,6 +238,10 @@ fun secondaryButtonBorder(): BorderStroke? =
     } else {
         null
     }
+
+/** 卡片内嵌控件专用描边：深色模式下也始终可见。 */
+@Composable
+fun insetBorder(): BorderStroke = BorderStroke(1.dp, BadgeColors.InsetBorder)
 
 @Composable
 fun BadgeTheme(
@@ -376,7 +391,8 @@ fun SettingRow(
 fun SegmentedControl(
     labels: List<String>,
     selectedIndex: Int,
-    onSelect: (Int) -> Unit
+    onSelect: (Int) -> Unit,
+    inset: Boolean = false
 ) {
     val shape = RoundedCornerShape(13.dp)
     val isDark = BadgeColors.IsDark
@@ -384,8 +400,12 @@ fun SegmentedControl(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
-            .background(BadgeColors.SegmentTrack)
-            .border(1.dp, BadgeColors.PanelBorder, shape)
+            .background(if (inset) BadgeColors.InsetSurface else BadgeColors.SegmentTrack)
+            .border(
+                width = 1.dp,
+                color = if (inset) BadgeColors.InsetBorder else BadgeColors.PanelBorder,
+                shape = shape
+            )
             .padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
@@ -433,26 +453,34 @@ fun BadgeTextField(
     enabled: Boolean = true,
     singleLine: Boolean = true,
     minLines: Int = 1,
+    maxLines: Int = if (singleLine) 1 else Int.MAX_VALUE,
     visualTransformation: VisualTransformation = VisualTransformation.None,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
-    keyboardActions: KeyboardActions = KeyboardActions.Default
+    keyboardActions: KeyboardActions = KeyboardActions.Default,
+    trailingIcon: (@Composable () -> Unit)? = null,
+    inset: Boolean = false
 ) {
     val shape = RoundedCornerShape(12.dp)
+    val container = if (inset) BadgeColors.InsetSurface else BadgeColors.Panels
+    val borderColor = if (inset) BadgeColors.InsetBorder else BadgeColors.PanelBorder
     TextField(
         value = value,
         onValueChange = onValueChange,
         enabled = enabled,
         singleLine = singleLine,
         minLines = minLines,
-        placeholder = { Text(text = placeholder, color = BadgeColors.Muted) },
+        maxLines = maxLines,
+        textStyle = androidx.compose.ui.text.TextStyle(fontSize = 15.sp),
+        placeholder = { Text(text = placeholder, color = BadgeColors.Muted, fontSize = 14.sp) },
+        trailingIcon = trailingIcon,
         visualTransformation = visualTransformation,
         keyboardOptions = keyboardOptions,
         keyboardActions = keyboardActions,
         shape = shape,
         colors = TextFieldDefaults.colors(
-            focusedContainerColor = BadgeColors.Panels,
-            unfocusedContainerColor = BadgeColors.Panels,
-            disabledContainerColor = BadgeColors.Panels.copy(alpha = 0.6f),
+            focusedContainerColor = container,
+            unfocusedContainerColor = container,
+            disabledContainerColor = container.copy(alpha = 0.6f),
             focusedTextColor = BadgeColors.TextPrimary,
             unfocusedTextColor = BadgeColors.TextPrimary,
             disabledTextColor = BadgeColors.Muted,
@@ -463,7 +491,7 @@ fun BadgeTextField(
         ),
         modifier = modifier
             .fillMaxWidth()
-            .border(1.dp, BadgeColors.PanelBorder, shape)
+            .border(1.dp, borderColor, shape)
     )
 }
 

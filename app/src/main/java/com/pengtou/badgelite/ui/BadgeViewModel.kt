@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.pengtou.badgelite.BadgeApp
 import com.pengtou.badgelite.BuildConfig
 import com.pengtou.badgelite.data.ai.GenerateResult
+import com.pengtou.badgelite.data.ai.ModelsResult
 import com.pengtou.badgelite.data.ble.BadgeBleListener
 import com.pengtou.badgelite.data.ble.BadgeBleManager
 import com.pengtou.badgelite.data.cast.WifiCastServer
@@ -17,8 +18,12 @@ import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.data.storage.ThemeCategory
 import com.pengtou.badgelite.data.update.DownloadResult
 import com.pengtou.badgelite.data.update.UpdateCheckResult
+import com.pengtou.badgelite.protocol.AiImageQuality
+import com.pengtou.badgelite.protocol.AiImageShape
+import com.pengtou.badgelite.protocol.AiImageSize
 import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.protocol.AiServiceConfig
+import com.pengtou.badgelite.protocol.AiWatermarkMode
 import com.pengtou.badgelite.protocol.BadgeDevice
 import com.pengtou.badgelite.protocol.BadgeProtocol
 import com.pengtou.badgelite.protocol.BadgeStatus
@@ -79,6 +84,10 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     private var savedUrl: String = AiProtocol.DEFAULT_URL
     private var savedModel: String = AiProtocol.DEFAULT_MODEL
+    // 模型列表拉取使用代号 + Job 双重保护：关闭设置页或更换地址后，
+    // 过期请求既会被取消，也不会再回写 availableModels / modelsHint。
+    private val modelsToken = AtomicInteger(0)
+    private var modelsJob: Job? = null
     @Volatile private var deviceId: String = ""
     @Volatile private var lastDevice: String = ""
     @Volatile private var loadedSlot: Int = -1
@@ -1864,7 +1873,14 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 val s = aiVault.readService()
                 savedUrl = s?.url ?: AiProtocol.DEFAULT_URL
                 savedModel = s?.model ?: AiProtocol.DEFAULT_MODEL
-                _ui.update { it.copy(configured = s != null, savedUrl = savedUrl) }
+                _ui.update {
+                    it.copy(
+                        configured = s != null,
+                        savedUrl = savedUrl,
+                        // 创作页展示的「当前模型」必须与实际保存的一致，避免显示未生效的草稿。
+                        model = savedModel
+                    )
+                }
             } catch (_: Throwable) {
                 note("请解锁手机后重新打开应用")
             } finally {
@@ -1876,23 +1892,150 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     fun showAiConfig() {
         val st = _ui.value
         if (st.configuring || st.generating) return
+        cancelModelsFetch()
         _ui.update {
             it.copy(
                 address = savedUrl,
                 model = savedModel,
                 draftKey = "",
+                fetchingModels = false,
+                availableModels = emptyList(),
+                modelsHint = "",
                 settingsOpen = true
             )
         }
     }
 
     fun closeAiConfig() {
-        _ui.update { it.copy(draftKey = "", settingsOpen = false) }
+        cancelModelsFetch()
+        _ui.update {
+            it.copy(
+                draftKey = "",
+                fetchingModels = false,
+                availableModels = emptyList(),
+                modelsHint = "",
+                // 放弃未保存的草稿，模型名回到已保存值，保证创作页显示与实际请求一致。
+                model = savedModel,
+                settingsOpen = false
+            )
+        }
     }
 
-    fun updateAiAddress(v: String) { _ui.update { it.copy(address = v) } }
+    private fun cancelModelsFetch() {
+        modelsToken.incrementAndGet()
+        modelsJob?.cancel()
+        modelsJob = null
+    }
+
+    fun updateAiAddress(v: String) {
+        if (_ui.value.address != v) cancelModelsFetch()
+        _ui.update {
+            val changed = it.address != v
+            it.copy(
+                address = v,
+                fetchingModels = if (changed) false else it.fetchingModels,
+                availableModels = if (changed) emptyList() else it.availableModels,
+                modelsHint = if (changed) "" else it.modelsHint
+            )
+        }
+    }
+
     fun updateAiModel(v: String) { _ui.update { it.copy(model = v.take(160)) } }
     fun updateAiDraftKey(v: String) { _ui.update { it.copy(draftKey = v) } }
+    fun selectAiModel(modelId: String) { _ui.update { it.copy(model = modelId.take(160)) } }
+
+    fun setAiImageSize(size: AiImageSize) {
+        _ui.update { it.copy(aiOptions = it.aiOptions.copy(size = size)) }
+    }
+
+    fun setAiImageShape(shape: AiImageShape) {
+        _ui.update { it.copy(aiOptions = it.aiOptions.copy(shape = shape)) }
+    }
+
+    fun setAiWatermarkMode(mode: AiWatermarkMode) {
+        _ui.update { it.copy(aiOptions = it.aiOptions.copy(watermark = mode)) }
+    }
+
+    fun setAiImageQuality(quality: AiImageQuality) {
+        _ui.update { it.copy(aiOptions = it.aiOptions.copy(quality = quality)) }
+    }
+
+    fun fetchAiModels() {
+        val st = _ui.value
+        if (st.fetchingModels || st.configuring || st.generating) return
+        val normalizedEndpoint = AiProtocol.endpoint(st.address)
+        val modelsUrl = AiProtocol.modelsEndpoint(st.address)
+        if (normalizedEndpoint.isEmpty() || modelsUrl.isEmpty()) {
+            _ui.update { it.copy(modelsHint = "请先填写有效的 HTTPS 服务地址") }
+            return
+        }
+        cancelModelsFetch()
+        val token = modelsToken.get()
+        _ui.update { it.copy(fetchingModels = true, modelsHint = "正在拉取模型列表…") }
+        modelsJob = viewModelScope.launch {
+            try {
+                var key = st.draftKey.trim()
+                if (key.isEmpty()) {
+                    val prev = aiVault.readService()
+                    if (prev == null || prev.url != normalizedEndpoint) {
+                        if (token == modelsToken.get()) {
+                            _ui.update { it.copy(modelsHint = "请先填写 API Key（更换服务地址后需重新填写）") }
+                        }
+                        return@launch
+                    }
+                    key = prev.key
+                }
+                if (!AiProtocol.isValidKey(key)) {
+                    if (token == modelsToken.get()) {
+                        _ui.update { it.copy(modelsHint = "请检查 API Key 长度与空格") }
+                    }
+                    return@launch
+                }
+                when (val res = aiClient.fetchModels(modelsUrl, key)) {
+                    is ModelsResult.Success -> {
+                        if (token != modelsToken.get()) return@launch
+                        if (res.models.isEmpty()) {
+                            _ui.update {
+                                it.copy(
+                                    availableModels = emptyList(),
+                                    modelsHint = "服务端未返回可选模型，请直接手动填写"
+                                )
+                            }
+                        } else {
+                            val imageCount = res.models.count { AiProtocol.isLikelyImageModel(it) }
+                            val summary = if (imageCount > 0) {
+                                "已获取 ${res.models.size} 个模型（优先置顶 $imageCount 个生图模型）"
+                            } else {
+                                "已获取 ${res.models.size} 个模型，点击下方选用"
+                            }
+                            _ui.update {
+                                it.copy(
+                                    availableModels = res.models,
+                                    modelsHint = summary
+                                )
+                            }
+                        }
+                    }
+                    is ModelsResult.Failure -> {
+                        if (token == modelsToken.get()) {
+                            _ui.update { it.copy(modelsHint = res.message) }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                if (token == modelsToken.get()) {
+                    _ui.update { it.copy(modelsHint = "获取模型列表失败，请检查网络或地址") }
+                }
+            } finally {
+                if (token == modelsToken.get()) {
+                    _ui.update { it.copy(fetchingModels = false) }
+                }
+            }
+        }
+    }
+
     fun updateIdea(v: String) { _ui.update { it.copy(idea = v.take(600)) } }
     fun toggleStyle(index: Int) {
         _ui.update { it.copy(styleIndex = if (it.styleIndex == index) -1 else index) }
@@ -1970,8 +2113,14 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         if (st.generating || st.cropBusy || st.configuring) return
         if (!st.configured) { showAiConfig(); return }
         if (st.idea.trim().isEmpty()) { _ui.update { it.copy(feedback = "请先描述你想要的画面") }; return }
-        val prompt = AiProtocol.buildPrompt(st.idea, st.styleIndex)
-        _ui.update { it.copy(generating = true, feedback = "正在生成，请稍候…") }
+        val options = st.aiOptions
+        val prompt = AiProtocol.buildPrompt(
+            idea = st.idea,
+            styleIndex = st.styleIndex,
+            shape = options.shape,
+            watermark = options.watermark
+        )
+        _ui.update { it.copy(generating = true, feedback = "正在生成（${options.size.shortLabel}），请稍候…") }
         viewModelScope.launch {
             try {
                 val svc = aiVault.readService()
@@ -1979,7 +2128,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     _ui.update { it.copy(feedback = "请重新配置 AI 服务") }
                     return@launch
                 }
-                when (val res = aiClient.generate(svc, prompt) {
+                when (val res = aiClient.generate(svc, prompt, options) {
                     _ui.update { it.copy(feedback = "正在读取图片…") }
                 }) {
                     is GenerateResult.Success -> _ui.update {

@@ -18,6 +18,72 @@ class AiProtocolTest {
     }
 
     @Test
+    fun endpointAndModelsEndpointStayConsistentForEveryAcceptedForm() {
+        // 「获取模型」能识别的写法，生图接口必须归一化到同一条路径，
+        // 否则会出现拉取模型成功但生图永远 404 的情况。
+        val inputs = listOf(
+            "https://api.vtry.de",
+            "https://api.vtry.de/v1",
+            "https://api.vtry.de/v1/images",
+            "https://api.vtry.de/v1/images/generations",
+            "https://api.vtry.de/v1/models",
+            "https://api.example.com/openai/v1/images/generations"
+        )
+        for (input in inputs) {
+            val generate = AiProtocol.endpoint(input)
+            val models = AiProtocol.modelsEndpoint(input)
+            assertTrue("endpoint should accept $input", generate.isNotEmpty())
+            assertTrue("modelsEndpoint should accept $input", models.isNotEmpty())
+            assertTrue("generate endpoint must be normalized for $input", generate.endsWith("/images/generations"))
+            assertTrue("models endpoint must be normalized for $input", models.endsWith("/models"))
+            // 二者必须指向同一个 API 根路径
+            assertEquals(
+                generate.removeSuffix("/images/generations"),
+                models.removeSuffix("/models")
+            )
+            // 归一化结果必须幂等，保存后再次校验不会变化
+            assertEquals(generate, AiProtocol.endpoint(generate))
+        }
+
+        assertEquals("https://api.vtry.de/v1/images/generations", AiProtocol.endpoint("https://api.vtry.de/v1/models"))
+        assertEquals("https://api.vtry.de/v1/images/generations", AiProtocol.endpoint("https://api.vtry.de"))
+    }
+
+    @Test
+    fun endpointRejectsMalformedPortsHostsAndTraversalSegments() {
+        assertEquals("", AiProtocol.endpoint("https://api.example.com:99999/v1"))
+        assertEquals("", AiProtocol.endpoint("https://api.example.com:0/v1"))
+        assertEquals("", AiProtocol.endpoint("https://api.example.com:080/v1"))
+        assertEquals("", AiProtocol.endpoint("https://../v1"))
+        assertEquals("", AiProtocol.endpoint("https://.example.com/v1"))
+        assertEquals("", AiProtocol.endpoint("https://api.example.com/v1/.."))
+        assertEquals("", AiProtocol.modelsEndpoint("https://api.example.com:70000/v1"))
+    }
+
+    @Test
+    fun isPublicImageHostBlocksLoopbackPrivateAndReservedTargets() {
+        assertTrue(AiProtocol.isPublicImageHost("cdn.example.com"))
+        assertTrue(AiProtocol.isPublicImageHost("8.8.8.8"))
+        assertTrue(AiProtocol.isPublicImageHost("203.0.113.10"))
+
+        assertFalse(AiProtocol.isPublicImageHost("127.0.0.1"))
+        assertFalse(AiProtocol.isPublicImageHost("10.1.2.3"))
+        assertFalse(AiProtocol.isPublicImageHost("172.16.0.1"))
+        assertTrue(AiProtocol.isPublicImageHost("172.32.0.1"))
+        assertFalse(AiProtocol.isPublicImageHost("192.168.1.1"))
+        assertFalse(AiProtocol.isPublicImageHost("169.254.169.254"))
+        assertFalse(AiProtocol.isPublicImageHost("100.64.0.1"))
+        assertFalse(AiProtocol.isPublicImageHost("0.0.0.0"))
+        assertFalse(AiProtocol.isPublicImageHost("224.0.0.1"))
+        assertFalse(AiProtocol.isPublicImageHost("999.1.1.1"))
+        assertFalse(AiProtocol.isPublicImageHost("localhost"))
+        assertFalse(AiProtocol.isPublicImageHost("printer.local"))
+        assertFalse(AiProtocol.isPublicImageHost("intranet"))
+        assertFalse(AiProtocol.isPublicImageHost("[::1]"))
+        assertFalse(AiProtocol.isPublicImageHost(""))
+    }
+
+    @Test
     fun describeFailureMasksSecretsAndFormatsModerationBlocked() {
         val secret = "sk-secret-key-999999999"
         val body = """{"error":{"code":"moderation_blocked","message":"Blocked with Bearer $secret","request_id":"req_abc123456789"}}"""
@@ -120,5 +186,37 @@ class AiProtocolTest {
         assertEquals("宇航员橘猫。方形构图，主体居中，适合圆形徽章，重要内容避开四角。", p0)
         val p1 = AiProtocol.buildPrompt("宇航员橘猫", 0)
         assertTrue(p1.contains("风格：动漫插画"))
+
+        val p2 = AiProtocol.buildPrompt(
+            idea = "机甲少女",
+            styleIndex = 2,
+            shape = AiImageShape.STICKER,
+            watermark = AiWatermarkMode.OFF
+        )
+        assertTrue(p2.contains("徽章贴纸") || p2.contains("圆形贴纸"))
+        assertTrue(p2.contains("无水印"))
+    }
+
+    @Test
+    fun modelsEndpointDerivesOpenAiModelsUrlAcrossForms() {
+        assertEquals("https://api.vtry.de/v1/models", AiProtocol.modelsEndpoint("https://api.vtry.de/v1/images/generations"))
+        assertEquals("https://api.vtry.de/v1/models", AiProtocol.modelsEndpoint("https://api.vtry.de/v1/images/"))
+        assertEquals("https://api.vtry.de/v1/models", AiProtocol.modelsEndpoint("https://api.vtry.de/v1"))
+        assertEquals("https://api.vtry.de/v1/models", AiProtocol.modelsEndpoint("https://api.vtry.de"))
+        assertEquals("https://api.vtry.de/openai/v1/models", AiProtocol.modelsEndpoint("https://api.vtry.de/openai/v1/images/generations"))
+        assertEquals("https://api.vtry.de/v1/models", AiProtocol.modelsEndpoint("https://api.vtry.de/v1/models"))
+        assertEquals("", AiProtocol.modelsEndpoint("http://api.vtry.de/v1"))
+        assertEquals("", AiProtocol.modelsEndpoint("https://api.vtry.de/v1?x=1"))
+    }
+
+    @Test
+    fun sortModelsForImagePrioritizesImageModelsAndDeduplicates() {
+        val sorted = AiProtocol.sortModelsForImage(
+            listOf("gpt-4o", "flux-pro", "SenseNova-u1.6", "claude-3", "flux-pro", "bad model", "")
+        )
+        assertEquals(listOf("flux-pro", "SenseNova-u1.6", "claude-3", "gpt-4o"), sorted)
+        assertTrue(AiProtocol.isLikelyImageModel("SenseNova-u1.6"))
+        assertTrue(AiProtocol.isLikelyImageModel("gpt-image-1"))
+        assertFalse(AiProtocol.isLikelyImageModel("gpt-4o"))
     }
 }

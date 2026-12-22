@@ -3,10 +3,16 @@ package com.pengtou.badgelite.data
 import com.pengtou.badgelite.data.ai.AiImageClient
 import com.pengtou.badgelite.data.ai.AiVaultStore
 import com.pengtou.badgelite.data.ai.GenerateResult
+import com.pengtou.badgelite.data.ai.ModelsResult
 import com.pengtou.badgelite.data.ai.ResponseTooLargeException
 import com.pengtou.badgelite.data.ai.VaultKeyProvider
+import com.pengtou.badgelite.protocol.AiGenerateOptions
+import com.pengtou.badgelite.protocol.AiImageQuality
+import com.pengtou.badgelite.protocol.AiImageShape
+import com.pengtou.badgelite.protocol.AiImageSize
 import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.protocol.AiServiceConfig
+import com.pengtou.badgelite.protocol.AiWatermarkMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -759,6 +765,201 @@ class AiDataTest {
         assertTrue("Body reader did not finish in time", bodyReadDone.await(5, TimeUnit.SECONDS))
         assertTrue("Expected CancellationException during body read", caughtBodyCancellation.get())
         assertTrue("Expected OkHttp call to be cancelled during body read", bodyCallCanceled.get())
+    }
+
+    @Test
+    fun aiImageClientEncodesGenerateOptionsAndOmitsDefaults() {
+        val defaultBody = AiImageClient.encodeRequestBody("m1", "prompt")
+        val defaultObj = Json.parseToJsonElement(defaultBody) as JsonObject
+        assertEquals("1024x1024", defaultObj["size"]?.jsonPrimitive?.content)
+        assertFalse(defaultObj.containsKey("quality"))
+        assertFalse(defaultObj.containsKey("watermark"))
+
+        val customBody = AiImageClient.encodeRequestBody(
+            model = "SenseNova-u1.6",
+            prompt = "猫",
+            options = AiGenerateOptions(
+                size = AiImageSize.S2048,
+                shape = AiImageShape.SQUARE,
+                watermark = AiWatermarkMode.OFF,
+                quality = AiImageQuality.HD
+            )
+        )
+        val customObj = Json.parseToJsonElement(customBody) as JsonObject
+        assertEquals("2048x2048", customObj["size"]?.jsonPrimitive?.content)
+        assertEquals("hd", customObj["quality"]?.jsonPrimitive?.content)
+        assertEquals("false", customObj["watermark"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun aiImageClientParsesModelIdsAndImageUrlsSafely() {
+        val standard = """{"object":"list","data":[{"id":"gpt-4o"},{"id":"flux-schnell"},{"id":"SenseNova-u1.6"}]}"""
+        assertEquals(listOf("gpt-4o", "flux-schnell", "SenseNova-u1.6"), AiImageClient.parseModelIds(standard))
+
+        val altModels = """{"models":[{"name":"kolors-v1"},{"name":"dall-e-3"}]}"""
+        assertEquals(listOf("kolors-v1", "dall-e-3"), AiImageClient.parseModelIds(altModels))
+
+        val stringArray = """["sdxl-turbo","gpt-image-1"]"""
+        assertEquals(listOf("sdxl-turbo", "gpt-image-1"), AiImageClient.parseModelIds(stringArray))
+        assertNull(AiImageClient.parseModelIds("<html>err</html>"))
+
+        assertEquals(
+            "https://cdn.example.com/img.png",
+            AiImageClient.parseImageUrl("""{"data":[{"url":"https://cdn.example.com/img.png"}]}""")
+        )
+        assertNull(AiImageClient.parseImageUrl("""{"data":[{"url":"http://insecure.example.com/img.png"}]}"""))
+        assertNull(AiImageClient.parseImageUrl("""{"data":[{"url":"https://cdn.example.com/bad url.png"}]}"""))
+        // 客户端 SSRF 防护：拒绝内网 / 回环 / 链路本地目标与内嵌凭据
+        assertNull(AiImageClient.parseImageUrl("""{"data":[{"url":"https://192.168.1.1/admin"}]}"""))
+        assertNull(AiImageClient.parseImageUrl("""{"data":[{"url":"https://127.0.0.1:8443/internal"}]}"""))
+        assertNull(AiImageClient.parseImageUrl("""{"data":[{"url":"https://169.254.169.254/latest"}]}"""))
+        assertNull(AiImageClient.parseImageUrl("""{"data":[{"url":"https://router.local/img.png"}]}"""))
+        assertNull(AiImageClient.parseImageUrl("""{"data":[{"url":"https://user:pw@cdn.example.com/img.png"}]}"""))
+    }
+
+    @Test
+    fun aiImageClientRetriesWithoutExtendedFieldsWhenStrictEndpointRejectsThem() = runBlocking {
+        val validConfig = validTestConfig()
+        val bodies = mutableListOf<String>()
+        val client = makeClient(
+            interceptor = Interceptor { chain ->
+                val buffer = Buffer()
+                chain.request().body?.writeTo(buffer)
+                val body = buffer.readUtf8()
+                bodies.add(body)
+                if (body.contains("\"watermark\"") || body.contains("\"quality\"")) {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(400)
+                        .message("Bad Request")
+                        .body(
+                            """{"error":{"message":"Unknown parameter: 'watermark'"}}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """{"data":[{"b64_json":"${Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3))}"}]}"""
+                                .toResponseBody("application/json".toMediaType())
+                        )
+                        .build()
+                }
+            },
+            bitmapDecoder = { null }
+        )
+
+        val options = AiGenerateOptions(
+            size = AiImageSize.S2048,
+            shape = AiImageShape.SQUARE,
+            watermark = AiWatermarkMode.OFF,
+            quality = AiImageQuality.HD
+        )
+        val result = client.generate(validConfig, "猫", options)
+
+        // 第一次带扩展字段被拒，第二次自动降级重试
+        assertEquals(2, bodies.size)
+        assertTrue(bodies[0].contains("\"watermark\":false"))
+        assertTrue(bodies[0].contains("\"quality\":\"hd\""))
+        assertFalse(bodies[1].contains("watermark"))
+        assertFalse(bodies[1].contains("quality"))
+        // 降级后服务端正常返回，图片由 bitmapDecoder 解码（此处返回 null 触发解析失败分支）
+        assertEquals(GenerateResult.Failure("图片解析失败，请检查服务返回内容"), result)
+    }
+
+    @Test
+    fun aiImageClientDoesNotRetryWhenModerationBlockedOrNoExtendedFields() = runBlocking {
+        val validConfig = validTestConfig()
+        val callCount = AtomicInteger(0)
+        val moderationClient = makeClient(
+            interceptor = Interceptor { chain ->
+                callCount.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(400)
+                    .message("Bad Request")
+                    .body(
+                        """{"error":{"code":"moderation_blocked","request_id":"req_abc123456789"}}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+        )
+        val res = moderationClient.generate(
+            validConfig,
+            "猫",
+            AiGenerateOptions(watermark = AiWatermarkMode.OFF)
+        )
+        assertEquals(1, callCount.get())
+        assertTrue(res is GenerateResult.Failure)
+        assertTrue((res as GenerateResult.Failure).message.contains("安全审核"))
+
+        val plainCount = AtomicInteger(0)
+        val plainClient = makeClient(
+            interceptor = Interceptor { chain ->
+                plainCount.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(400)
+                    .message("Bad Request")
+                    .body("""{"error":{"message":"bad model"}}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        )
+        plainClient.generate(validConfig, "猫")
+        assertEquals(1, plainCount.get())
+    }
+
+    @Test
+    fun aiImageClientFetchModelsNormalizesEndpointSortsImageFirstAndMasksErrors() = runBlocking {
+        val capturedUrl = AtomicReference<String?>()
+        val capturedAuth = AtomicReference<String?>()
+        val okClient = makeClient(
+            interceptor = Interceptor { chain ->
+                capturedUrl.set(chain.request().url.toString())
+                capturedAuth.set(chain.request().header("Authorization"))
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"data":[{"id":"gpt-4o"},{"id":"SenseNova-u1.6"},{"id":"flux-pro"}]}"""
+                            .toResponseBody("application/json".toMediaType())
+                    )
+                    .build()
+            }
+        )
+        val res = okClient.fetchModels("https://api.vtry.de/v1/images/generations", "sk-test-models-12345")
+        assertEquals("https://api.vtry.de/v1/models", capturedUrl.get())
+        assertEquals("Bearer sk-test-models-12345", capturedAuth.get())
+        assertTrue(res is ModelsResult.Success)
+        assertEquals(listOf("flux-pro", "SenseNova-u1.6", "gpt-4o"), (res as ModelsResult.Success).models)
+
+        val secretKey = "sk-secret-models-99999"
+        val errClient = makeClient(
+            interceptor = Interceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(401)
+                    .message("Unauthorized")
+                    .body("""{"error":{"message":"Bad key $secretKey"}}""".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+        )
+        val errRes = errClient.fetchModels("https://api.vtry.de/v1", secretKey)
+        assertTrue(errRes is ModelsResult.Failure)
+        val errMsg = (errRes as ModelsResult.Failure).message
+        assertTrue(errMsg.contains("获取模型失败（401）"))
+        assertFalse(errMsg.contains(secretKey))
     }
 
     private fun makeClient(
