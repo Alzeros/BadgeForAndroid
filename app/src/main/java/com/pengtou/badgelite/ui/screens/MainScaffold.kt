@@ -36,6 +36,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -50,7 +54,9 @@ import com.pengtou.badgelite.BuildConfig
 import com.pengtou.badgelite.R
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.ui.BadgeViewModel
+import com.pengtou.badgelite.ui.theme.BackIconButton
 import com.pengtou.badgelite.ui.theme.BadgeColors
+import com.pengtou.badgelite.ui.theme.SearchIconButton
 import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 
 private val TAB_LABELS = listOf("首页", "图库", "创作", "碰一碰", "我的")
@@ -75,6 +81,11 @@ fun MainScaffold(
     val scrollState = rememberScrollState()
     val galleryGridState = rememberLazyGridState()
     val deviceGalleryGridState = rememberLazyGridState()
+    var gallerySearchOpen by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(state.tab) {
+        if (state.tab != 1) gallerySearchOpen = false
+    }
 
     val pageKey = listOf(
         state.castOpen, state.networkPage, state.galleryOpen, state.editSlot,
@@ -91,8 +102,26 @@ fun MainScaffold(
 
     BackHandler(enabled = interceptBack) { vm.onBackPress() }
 
-    val galleryGrid = !state.castOpen && !state.networkPage && !state.galleryOpen &&
-        !state.deviceOpen && !state.settingsOpen && !state.privacyOpen && state.detail < 0 && state.tab == 1 &&
+    val themeCount = LocalWorksLogic.THEME_TITLES.size
+    val subpageHeader: SubpageHeader? = when {
+        state.castOpen -> SubpageHeader("万人同频", backEnabled = true) { vm.closeCast() }
+        state.networkPage -> SubpageHeader("吧唧网络", backEnabled = true) { vm.closeNetworkPage() }
+        state.galleryOpen && state.editSlot > 0 ->
+            SubpageHeader("修改设备作品名", backEnabled = true) { vm.closeSlotEditOrGallery() }
+        state.galleryOpen -> SubpageHeader(
+            title = if (state.replacing) "选择要替换的图片" else "设备图库",
+            backEnabled = true
+        ) { vm.closeSlotEditOrGallery() }
+        state.deviceOpen -> SubpageHeader("我的设备", backEnabled = !state.testing) { vm.closeDevice() }
+        state.settingsOpen -> SubpageHeader("AI 服务设置", backEnabled = !state.configuring) { vm.closeAiConfig() }
+        state.privacyOpen -> SubpageHeader("隐私与数据", backEnabled = !state.storageBusy) { vm.closePrivacyPage() }
+        state.detail >= 0 && state.editingName && state.detail >= themeCount ->
+            SubpageHeader("重命名作品", backEnabled = true) { vm.cancelRenameWork() }
+        state.detail >= 0 -> SubpageHeader("作品详情", backEnabled = !state.sending) { vm.closeDetail() }
+        else -> null
+    }
+
+    val galleryGrid = subpageHeader == null && state.tab == 1 &&
         !(state.sending && state.selected.isNotEmpty())
     val deviceGalleryGrid = !state.castOpen && !state.networkPage &&
         state.galleryOpen && state.editSlot == 0
@@ -106,14 +135,36 @@ fun MainScaffold(
             )
             .imePadding()
     ) {
-        // 顶部栏
-        BadgeTopBar(
-            showMultiSelect = state.tab == 1 && state.detail < 0 && !state.deviceOpen &&
-                !state.sending && !state.castOpen && !state.settingsOpen && !state.privacyOpen,
-            selecting = state.selecting,
-            operation = state.operation,
-            vm = vm
-        )
+        // 顶部栏：二级页直接切换为「返回箭头 + 标题」，不再与内容区叠加双层标题
+        if (subpageHeader != null) {
+            BadgeSubpageTopBar(
+                title = subpageHeader.title,
+                backEnabled = subpageHeader.backEnabled,
+                onBack = subpageHeader.onBack,
+                trailing = if (state.settingsOpen) {
+                    { AiConfigStatusBadge(state) }
+                } else {
+                    null
+                }
+            )
+        } else {
+            val searchVisible = gallerySearchOpen || state.query.isNotEmpty()
+            BadgeTopBar(
+                showMultiSelect = state.tab == 1 && !state.sending,
+                searchActive = searchVisible,
+                onToggleSearch = {
+                    if (searchVisible) {
+                        gallerySearchOpen = false
+                        vm.updateQuery("")
+                    } else {
+                        gallerySearchOpen = true
+                    }
+                },
+                selecting = state.selecting,
+                operation = state.operation,
+                vm = vm
+            )
+        }
 
         // 主内容区：图库列表使用懒加载网格，其余页面使用统一样式的滚动列。
         // BoxWithConstraints 拿到可用高度，供首页按屏高自适应徽章尺寸，
@@ -129,7 +180,12 @@ fun MainScaffold(
                     state = state,
                     vm = vm,
                     title = TAB_LABELS[1],
-                    gridState = galleryGridState
+                    gridState = galleryGridState,
+                    searchOpen = gallerySearchOpen || state.query.isNotEmpty(),
+                    onCloseSearch = {
+                        gallerySearchOpen = false
+                        vm.updateQuery("")
+                    }
                 )
                 deviceGalleryGrid -> DeviceGalleryGridScreen(
                     state = state,
@@ -137,19 +193,21 @@ fun MainScaffold(
                     gridState = deviceGalleryGridState
                 )
                 else -> {
-                    // 一级页（底部 5 个 Tab）共用同一套骨架：统一页头 + 内容区。
-                    // 内容区在内容不足一屏时垂直居中，溢出时从顶部开始滚动，
-                    // 让五个模块页的视觉重心落在同一位置。
-                    val isTabPage = !state.castOpen && !state.networkPage && !state.galleryOpen &&
-                        !state.deviceOpen && !state.settingsOpen && !state.privacyOpen && state.detail < 0
+                    val isTabPage = subpageHeader == null && !(state.tab == 1 && state.sending)
                     val titleBlockHeight = if (isTabPage) 43.dp else 0.dp
-                    val bodyMinHeight = (contentHeight - 22.dp - titleBlockHeight).coerceAtLeast(0.dp)
+                    val topPad = if (subpageHeader != null) 10.dp else 8.dp
+                    val bottomPad = if (subpageHeader != null) 20.dp else 14.dp
+                    val bodyMinHeight = (contentHeight - topPad - bottomPad - titleBlockHeight).coerceAtLeast(0.dp)
+                    // 仅空状态（碰一碰）、首页及批量发送聚焦页垂直居中；
+                    // 二级页、创作页与「我的」设置页固定顶对齐，避免标题下方出现大段空白。
+                    val centerBody = (isTabPage && (state.tab == 0 || state.tab == 3)) ||
+                        (subpageHeader == null && state.tab == 1 && state.sending)
 
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(scrollState)
-                            .padding(start = 20.dp, end = 20.dp, top = 8.dp, bottom = 14.dp),
+                            .padding(start = 20.dp, end = 20.dp, top = topPad, bottom = bottomPad),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         if (isTabPage) {
@@ -167,8 +225,8 @@ fun MainScaffold(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = bodyMinHeight),
-                            contentAlignment = Alignment.Center
+                                .then(if (centerBody) Modifier.heightIn(min = bodyMinHeight) else Modifier),
+                            contentAlignment = if (centerBody) Alignment.Center else Alignment.TopCenter
                         ) {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
@@ -285,9 +343,46 @@ fun MainScaffold(
     }
 }
 
+private data class SubpageHeader(
+    val title: String,
+    val backEnabled: Boolean,
+    val onBack: () -> Unit
+)
+
+@Composable
+private fun BadgeSubpageTopBar(
+    title: String,
+    backEnabled: Boolean,
+    onBack: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+            .padding(start = 10.dp, end = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        BackIconButton(enabled = backEnabled, onClick = onBack)
+        Text(
+            text = title,
+            fontSize = 19.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = BadgeColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        trailing?.invoke()
+    }
+}
+
 @Composable
 private fun BadgeTopBar(
     showMultiSelect: Boolean,
+    searchActive: Boolean,
+    onToggleSearch: () -> Unit,
     selecting: Boolean,
     operation: Boolean,
     vm: BadgeViewModel
@@ -296,7 +391,7 @@ private fun BadgeTopBar(
         modifier = Modifier
             .fillMaxWidth()
             .height(56.dp)
-            .padding(horizontal = 18.dp),
+            .padding(start = 18.dp, end = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -314,8 +409,17 @@ private fun BadgeTopBar(
         )
         if (showMultiSelect) {
             Spacer(modifier = Modifier.weight(1f))
-            TextButton(enabled = !operation, onClick = { vm.toggleSelecting() }) {
-                Text(if (selecting) "取消多选" else "多选", color = BadgeColors.Pink)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                SearchIconButton(
+                    active = searchActive,
+                    onClick = onToggleSearch
+                )
+                TextButton(enabled = !operation, onClick = { vm.toggleSelecting() }) {
+                    Text(if (selecting) "取消多选" else "多选", color = BadgeColors.Pink)
+                }
             }
         }
     }

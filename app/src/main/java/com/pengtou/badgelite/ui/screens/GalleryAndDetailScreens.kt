@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
@@ -30,11 +31,18 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -44,7 +52,6 @@ import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.data.storage.ThemeCategory
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
-import com.pengtou.badgelite.ui.theme.BackLinkButton
 import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.BadgeTextField
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
@@ -89,83 +96,94 @@ fun GalleryGridScreen(
     state: BadgeUiState,
     vm: BadgeViewModel,
     title: String,
-    gridState: LazyGridState
+    gridState: LazyGridState,
+    searchOpen: Boolean = false,
+    onCloseSearch: () -> Unit = {}
 ) {
     val ids = vm.filteredGalleryIds()
     Column(modifier = Modifier.fillMaxSize()) {
-        // 标题与筛选/搜索固定在顶部，避免搜索框随列表滚出屏幕失焦。
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 22.dp, end = 22.dp, top = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Text(
-                text = title,
-                color = BadgeColors.TextPrimary,
-                fontSize = 27.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.fillMaxWidth()
-            )
-            SegmentedControl(
-                labels = listOf("主题图库", "我的收藏"),
-                selectedIndex = state.filter,
-                onSelect = { vm.setFilter(it) }
-            )
-            if (state.filter == 0) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ThemeCategory.entries.forEach { category ->
-                        val active = state.themeCategory == category
-                        val chipShape = RoundedCornerShape(10.dp)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .clip(chipShape)
-                                .background(if (active) BadgeColors.StyleActive else BadgeColors.Panels)
-                                .border(
-                                    width = 1.dp,
-                                    color = if (active) BadgeColors.StyleActiveBorder else BadgeColors.PanelBorder,
-                                    shape = chipShape
-                                )
-                                .selectable(
-                                    selected = active,
-                                    role = Role.Tab,
-                                    onClick = { vm.setThemeCategory(category) }
-                                ),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = category.label,
-                                fontSize = 13.sp,
-                                fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
-                                color = if (active) BadgeColors.StyleActiveText else BadgeColors.Muted,
-                                maxLines = 1,
-                                softWrap = false
-                            )
-                        }
-                    }
-                }
-            }
-            BadgeTextField(
-                value = state.query,
-                onValueChange = { vm.updateQuery(it) },
-                placeholder = "搜索作品"
+        // 仅在点击顶栏搜索图标或存在搜索词时展开紧凑搜索条，避免常驻挤占图库可视区。
+        if (searchOpen) {
+            GallerySearchBar(
+                query = state.query,
+                onQueryChange = { vm.updateQuery(it) },
+                onClose = onCloseSearch
             )
         }
+        // 标题、分段开关与分类标签全部放进网格头部随列表滚走，浏览时只保留单行顶栏。
         LazyVerticalGrid(
             columns = GridCells.Fixed(2),
             state = gridState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 14.dp, bottom = 26.dp),
+            contentPadding = PaddingValues(
+                start = 20.dp,
+                end = 20.dp,
+                top = if (searchOpen) 6.dp else 8.dp,
+                bottom = 22.dp
+            ),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            item(key = "header", span = { GridItemSpan(maxLineSpan) }) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = title,
+                        color = BadgeColors.TextPrimary,
+                        fontSize = 25.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    SegmentedControl(
+                        labels = listOf("主题图库", "我的收藏"),
+                        selectedIndex = state.filter,
+                        onSelect = { vm.setFilter(it) },
+                        itemHeight = 38.dp
+                    )
+                    if (state.filter == 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            ThemeCategory.entries.forEach { category ->
+                                val active = state.themeCategory == category
+                                val chipShape = RoundedCornerShape(9.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(32.dp)
+                                        .clip(chipShape)
+                                        .background(if (active) BadgeColors.StyleActive else BadgeColors.Panels)
+                                        .border(
+                                            width = 1.dp,
+                                            color = if (active) BadgeColors.StyleActiveBorder else BadgeColors.PanelBorder,
+                                            shape = chipShape
+                                        )
+                                        .selectable(
+                                            selected = active,
+                                            role = Role.Tab,
+                                            onClick = { vm.setThemeCategory(category) }
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = category.label,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (active) FontWeight.Medium else FontWeight.Normal,
+                                        color = if (active) BadgeColors.StyleActiveText else BadgeColors.Muted,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (ids.isEmpty()) {
                 item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
                     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -188,6 +206,71 @@ fun GalleryGridScreen(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun GallerySearchBar(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    onClose: () -> Unit
+) {
+    val focusRequester = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(Unit) {
+        if (query.isEmpty()) focusRequester.requestFocus()
+    }
+    val shape = RoundedCornerShape(11.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 20.dp, end = 12.dp, top = 2.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(40.dp)
+                .clip(shape)
+                .background(BadgeColors.Panels)
+                .border(1.dp, BadgeColors.PanelBorder, shape)
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            if (query.isEmpty()) {
+                Text(
+                    text = "搜索作品",
+                    color = BadgeColors.Muted,
+                    fontSize = 14.sp,
+                    maxLines = 1
+                )
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                textStyle = TextStyle(
+                    color = BadgeColors.TextPrimary,
+                    fontSize = 14.sp
+                ),
+                cursorBrush = SolidColor(BadgeColors.Pink),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { keyboard?.hide() }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(focusRequester)
+            )
+        }
+        TextButton(
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            onClick = {
+                keyboard?.hide()
+                onClose()
+            }
+        ) {
+            Text("取消", color = BadgeColors.Muted, fontSize = 14.sp, maxLines = 1, softWrap = false)
         }
     }
 }
@@ -243,12 +326,6 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
     val id = state.detail
     val themeCount = LocalWorksLogic.THEME_TITLES.size
     if (state.editingName && id >= themeCount) {
-        Text(
-            text = "重命名作品",
-            fontSize = 24.sp,
-            color = BadgeColors.TextPrimary,
-            modifier = Modifier.align(Alignment.Start)
-        )
         BadgeTextField(
             value = state.draftName,
             onValueChange = { vm.updateDraftName(it) },
@@ -263,9 +340,6 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
         return
     }
 
-    Box(modifier = Modifier.fillMaxWidth()) {
-        BackLinkButton(label = "‹ 返回图库", enabled = !state.sending) { vm.closeDetail() }
-    }
     WorkCircleImage(id = id, photos = state.photos, modifier = Modifier.fillMaxWidth(0.82f))
     Row(
         modifier = Modifier.fillMaxWidth(),

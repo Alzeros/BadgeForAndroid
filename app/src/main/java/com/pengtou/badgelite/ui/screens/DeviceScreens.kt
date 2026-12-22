@@ -28,8 +28,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -56,8 +54,8 @@ import com.pengtou.badgelite.protocol.BadgeProtocol
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.intervalLabel
-import com.pengtou.badgelite.ui.theme.BackLinkButton
 import com.pengtou.badgelite.ui.theme.BadgeColors
+import com.pengtou.badgelite.ui.theme.BadgeSlider
 import com.pengtou.badgelite.ui.theme.BadgeTextField
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SettingRow
@@ -72,10 +70,6 @@ fun ColumnScope.DevicePageScreen(
     onRequestBleScan: () -> Unit,
     onRequestBleReconnect: () -> Unit
 ) {
-    Box(modifier = Modifier.fillMaxWidth()) {
-        BackLinkButton(enabled = !state.testing) { vm.closeDevice() }
-    }
-    Text("我的设备", fontSize = 26.sp, color = BadgeColors.TextPrimary, modifier = Modifier.align(Alignment.Start))
     Text(state.bleInfo, fontSize = 15.sp, color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
     if (state.speedResult.isNotEmpty()) {
         Text(state.speedResult, fontSize = 14.sp, color = BadgeColors.Pink, modifier = Modifier.align(Alignment.Start))
@@ -90,8 +84,13 @@ fun ColumnScope.DevicePageScreen(
         state.devices.forEach { d ->
             SettingRow(d.name.ifEmpty { "附近的吧唧" }, "${d.rssi} dBm") { vm.connectDevice(d) }
         }
-        TextButton(onClick = { vm.ble.disconnect() }) {
-            Text("停止连接", color = BadgeColors.Muted)
+        val bleBusy = state.devices.isNotEmpty() ||
+            state.bleInfo.startsWith("正在") ||
+            state.bleInfo.startsWith("请核对")
+        if (bleBusy) {
+            TextButton(onClick = { vm.ble.disconnect() }) {
+                Text("停止连接", color = BadgeColors.Muted)
+            }
         }
     } else {
         val busy = state.operation || state.sending || state.testing
@@ -162,7 +161,7 @@ fun ColumnScope.DevicePageScreen(
                 if (!busy) sliderValue = br.toFloat().coerceIn(20f, 100f)
             }
             Text("屏幕亮度 ${sliderValue.roundToInt()}%", color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
-            Slider(
+            BadgeSlider(
                 value = sliderValue,
                 onValueChange = { sliderValue = (it / 5f).roundToInt() * 5f },
                 onValueChangeFinished = {
@@ -173,13 +172,7 @@ fun ColumnScope.DevicePageScreen(
                 },
                 enabled = !busy,
                 valueRange = 20f..100f,
-                steps = 15,
-                colors = SliderDefaults.colors(
-                    thumbColor = BadgeColors.Pink,
-                    activeTrackColor = BadgeColors.Pink,
-                    inactiveTrackColor = BadgeColors.SliderInactiveTrack
-                ),
-                modifier = Modifier.fillMaxWidth()
+                steps = 15
             )
         }
 
@@ -203,13 +196,9 @@ fun ColumnScope.DevicePageScreen(
 
 @Composable
 fun ColumnScope.DeviceGalleryEditScreen(state: BadgeUiState, vm: BadgeViewModel) {
-    Box(modifier = Modifier.fillMaxWidth()) {
-        BackLinkButton { vm.closeSlotEditOrGallery() }
-    }
     val slot = state.editSlot
     if (slot <= 0) return
     val preview = state.previews[slot]
-    Text("修改设备作品名", color = BadgeColors.TextPrimary, fontSize = 22.sp)
     if (preview != null) {
         Image(
             bitmap = preview.asImageBitmap(),
@@ -281,16 +270,6 @@ fun DeviceGalleryGridScreen(
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item(key = "back", span = { GridItemSpan(maxLineSpan) }) {
-            Box(modifier = Modifier.fillMaxWidth()) {
-                BackLinkButton { vm.closeSlotEditOrGallery() }
-            }
-        }
-        item(key = "title", span = { GridItemSpan(maxLineSpan) }) {
-            CenteredRow {
-                Text(if (state.replacing) "选择要替换的图片" else "设备图库", color = BadgeColors.TextPrimary, fontSize = 23.sp)
-            }
-        }
         item(key = "summary", span = { GridItemSpan(maxLineSpan) }) {
             CenteredRow {
                 Text(
@@ -425,10 +404,6 @@ private fun DeviceSlotCard(
 
 @Composable
 fun ColumnScope.DeviceNetworkScreen(state: BadgeUiState, vm: BadgeViewModel) {
-    Box(modifier = Modifier.fillMaxWidth()) {
-        BackLinkButton { vm.closeNetworkPage() }
-    }
-    Text("吧唧网络", fontSize = 25.sp, color = BadgeColors.TextPrimary, modifier = Modifier.align(Alignment.Start))
     Text(
         text = state.networkInfo.ifEmpty { "正在读取网络状态…" },
         color = BadgeColors.Muted,

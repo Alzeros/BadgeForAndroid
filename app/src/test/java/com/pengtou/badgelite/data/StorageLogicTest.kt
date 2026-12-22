@@ -525,6 +525,42 @@ class StorageLogicTest {
     }
 
     @Test
+    fun clampShiftForRotationPreventsCornerGaps() {
+        // 0 度时与原本的轴向平移上限完全一致
+        val (x0, y0) = ImageProcessor.clampShiftForRotation(
+            shiftX = 0.5f,
+            shiftY = 0.2f,
+            zoom = 1f,
+            ratio = 1.5f,
+            rotationDegrees = 0f
+        )
+        assertEquals(0.25f, x0, 0.001f)
+        assertEquals(0f, y0, 0.001f)
+
+        // 1.5:1 横图旋转 90 度后，水平方向余量为 0，垂直方向余量为 0.25
+        val (x90, y90) = ImageProcessor.clampShiftForRotation(
+            shiftX = 0.25f,
+            shiftY = 0.5f,
+            zoom = 1f,
+            ratio = 1.5f,
+            rotationDegrees = 90f
+        )
+        assertEquals(0f, x90, 0.001f)
+        assertEquals(0.25f, y90, 0.001f)
+
+        // 非法值安全回退
+        val (xn, yn) = ImageProcessor.clampShiftForRotation(
+            shiftX = Float.NaN,
+            shiftY = Float.POSITIVE_INFINITY,
+            zoom = Float.NaN,
+            ratio = 0f,
+            rotationDegrees = Float.NaN
+        )
+        assertEquals(0f, xn, 0.001f)
+        assertEquals(0f, yn, 0.001f)
+    }
+
+    @Test
     fun themeCategoryFilteringAndPreviewableIdsCoverAllWorks() {
         assertEquals((0..23).toList(), LocalWorksLogic.filterThemeIds(ThemeCategory.ALL))
         assertEquals((0..11).toList(), LocalWorksLogic.filterThemeIds(ThemeCategory.ANIME))

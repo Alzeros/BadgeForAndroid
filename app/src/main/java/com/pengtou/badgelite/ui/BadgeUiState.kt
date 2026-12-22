@@ -101,21 +101,27 @@ data class BadgeUiState(
     val cropRatio: Float = 1f,
     val cropShiftX: Float = 0f,
     val cropShiftY: Float = 0f,
+    val cropRotation: Float = 0f,
     val frameStyle: BadgeFrameStyle = BadgeFrameStyle.NONE,
     val cropName: String = "",
     val cropTransformed: Boolean = false,
     val cropBusy: Boolean = false,
 
+    /** 仅表示用户自己保存了自定义 AI 服务配置，与随包内置服务完全独立。 */
     val configured: Boolean = false,
-    /** true 表示当前用的是随包预置的生图服务，本机没有用户自己保存的配置。 */
-    val presetOnly: Boolean = false,
+    /** true 表示随包内置的生图服务可用，仅在创作页直接调用，不暴露到设置页。 */
+    val presetAvailable: Boolean = false,
+    /** 创作页当前是否选中内置的预置生图模型。 */
+    val usePresetModel: Boolean = false,
     val configuring: Boolean = false,
-    val savedUrl: String = AiProtocol.DEFAULT_URL,
-    val address: String = AiProtocol.DEFAULT_URL,
-    val model: String = AiProtocol.DEFAULT_MODEL,
+    val savedUrl: String = "",
+    val address: String = "",
+    val model: String = "",
     val draftKey: String = "",
-    /** 用户保存过的生图模型列表，创作页可在其中切换。 */
+    /** 用户已保存、并在创作页下拉框展示的生图模型列表。 */
     val aiModels: List<String> = emptyList(),
+    /** AI 服务设置页正在编辑的已勾选模型草稿列表，保存后写入 aiModels。 */
+    val draftAiModels: List<String> = emptyList(),
     /** 创作页当前选中的生图模型；为空时回退到配置里保存的模型。 */
     val activeModel: String = "",
     val fetchingModels: Boolean = false,

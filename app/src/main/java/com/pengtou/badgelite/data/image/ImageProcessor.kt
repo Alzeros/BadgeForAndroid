@@ -30,8 +30,10 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 enum class BadgeFrameStyle(val label: String) {
     NONE("无边框"),
@@ -271,7 +273,8 @@ class ImageProcessor(context: Context) {
         ratio: Float,
         shiftX: Float,
         shiftY: Float,
-        frameStyle: BadgeFrameStyle = BadgeFrameStyle.NONE
+        frameStyle: BadgeFrameStyle = BadgeFrameStyle.NONE,
+        rotationDegrees: Float = 0f
     ): ByteArray = withContext(Dispatchers.Default) {
         require(!source.isRecycled && source.width > 0 && source.height > 0) {
             "Source bitmap is invalid or recycled"
@@ -280,7 +283,10 @@ class ImageProcessor(context: Context) {
         val edge = edgeInt.toFloat()
         val fallbackRatio = source.width.toFloat() / source.height.toFloat()
         val effectiveRatio = if (ratio.isFinite() && ratio > 0f) ratio else fallbackRatio
-        val bounds = computeCropBounds(edge, zoom, effectiveRatio, shiftX, shiftY)
+        val safeRotation = if (rotationDegrees.isFinite()) rotationDegrees else 0f
+        val safeShiftX = if (shiftX.isFinite()) shiftX else 0f
+        val safeShiftY = if (shiftY.isFinite()) shiftY else 0f
+        val bounds = computeCropBounds(edge, zoom, effectiveRatio, 0f, 0f)
 
         val output = Bitmap.createBitmap(edgeInt, edgeInt, Bitmap.Config.ARGB_8888)
         try {
@@ -290,6 +296,12 @@ class ImageProcessor(context: Context) {
             }
             canvas.save()
             canvas.clipPath(clipPath)
+            canvas.save()
+            // 与 Compose graphicsLayer 严格一致：先缩放居中、再绕中心旋转、最后按屏幕坐标平移。
+            canvas.translate(safeShiftX * edge, safeShiftY * edge)
+            if (safeRotation != 0f) {
+                canvas.rotate(safeRotation, edge / 2f, edge / 2f)
+            }
             val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             canvas.drawBitmap(
                 source,
@@ -297,6 +309,7 @@ class ImageProcessor(context: Context) {
                 RectF(bounds.left, bounds.top, bounds.right, bounds.bottom),
                 bitmapPaint
             )
+            canvas.restore()
             drawFrameOverlay(canvas, edge, frameStyle)
             canvas.restore()
 
@@ -519,6 +532,32 @@ class ImageProcessor(context: Context) {
                 .take(40)
                 .trimEnd('_', '.')
             return cleaned.ifEmpty { "badge_work" }
+        }
+
+        /**
+         * 计算任意旋转角度下保证图片完全覆盖圆形徽章的屏幕坐标平移上限并裁剪。
+         * 做法是把位移旋回图片自身局部轴，按局部余量裁剪后再旋回屏幕坐标。
+         */
+        fun clampShiftForRotation(
+            shiftX: Float,
+            shiftY: Float,
+            zoom: Float,
+            ratio: Float,
+            rotationDegrees: Float
+        ): Pair<Float, Float> {
+            val safeZoom = if (zoom.isFinite() && zoom > 0f) zoom else 1f
+            val safeRatio = if (ratio.isFinite() && ratio > 0f) ratio else 1f
+            val safeRot = if (rotationDegrees.isFinite()) rotationDegrees else 0f
+            val safeX = if (shiftX.isFinite()) shiftX else 0f
+            val safeY = if (shiftY.isFinite()) shiftY else 0f
+            val maxLocalX = (safeZoom * max(1f, safeRatio) - 1f) / 2f
+            val maxLocalY = (safeZoom * max(1f, 1f / safeRatio) - 1f) / 2f
+            val rad = Math.toRadians(safeRot.toDouble())
+            val c = cos(rad).toFloat()
+            val s = sin(rad).toFloat()
+            val localX = (safeX * c + safeY * s).coerceIn(-maxLocalX, maxLocalX)
+            val localY = (-safeX * s + safeY * c).coerceIn(-maxLocalY, maxLocalY)
+            return (localX * c - localY * s) to (localX * s + localY * c)
         }
 
         fun computeCropBounds(

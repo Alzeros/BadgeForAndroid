@@ -13,6 +13,7 @@ import com.pengtou.badgelite.data.ble.BadgeBleListener
 import com.pengtou.badgelite.data.ble.BadgeBleManager
 import com.pengtou.badgelite.data.cast.WifiCastServer
 import com.pengtou.badgelite.data.image.BadgeFrameStyle
+import com.pengtou.badgelite.data.image.ImageProcessor
 import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.data.storage.ThemeCategory
@@ -83,8 +84,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     // Serializes binding/session state touched by off-main BLE callbacks with the main thread.
     private val stateLock = Any()
 
-    private var savedUrl: String = AiProtocol.DEFAULT_URL
-    private var savedModel: String = AiProtocol.DEFAULT_MODEL
+    private var savedUrl: String = ""
+    private var savedModel: String = ""
     // 模型列表拉取使用代号 + Job 双重保护：关闭设置页或更换地址后，
     // 过期请求既会被取消，也不会再回写 availableModels / modelsHint。
     private val modelsToken = AtomicInteger(0)
@@ -1636,6 +1637,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         cropZoom = 1f,
                         cropShiftX = 0f,
                         cropShiftY = 0f,
+                        cropRotation = 0f,
                         frameStyle = BadgeFrameStyle.NONE,
                         cropName = "",
                         cropTransformed = false
@@ -1670,6 +1672,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         cropZoom = 1f,
                         cropShiftX = 0f,
                         cropShiftY = 0f,
+                        cropRotation = 0f,
                         frameStyle = BadgeFrameStyle.NONE,
                         cropName = "",
                         cropTransformed = false
@@ -1699,6 +1702,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 cropZoom = 1f,
                 cropShiftX = 0f,
                 cropShiftY = 0f,
+                cropRotation = 0f,
                 frameStyle = BadgeFrameStyle.NONE,
                 cropName = "",
                 cropTransformed = false,
@@ -1718,10 +1722,11 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     cropZoom = 1f,
                     cropShiftX = 0f,
                     cropShiftY = 0f,
+                    cropRotation = 0f,
                     cropTransformed = false
                 )
             } else {
-                st.copy(cropZoom = 1f, cropShiftX = 0f, cropShiftY = 0f)
+                st.copy(cropZoom = 1f, cropShiftX = 0f, cropShiftY = 0f, cropRotation = 0f)
             }
         }
     }
@@ -1729,12 +1734,17 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     fun commitCropTransform(zoom: Float, newX: Float, newY: Float) {
         _ui.update { st ->
             val clampedZoom = zoom.coerceIn(1f, 3f)
-            val dx = (clampedZoom * max(1f, st.cropRatio) - 1f) / 2f
-            val dy = (clampedZoom * max(1f, 1f / st.cropRatio) - 1f) / 2f
+            val (sx, sy) = ImageProcessor.clampShiftForRotation(
+                shiftX = newX,
+                shiftY = newY,
+                zoom = clampedZoom,
+                ratio = st.cropRatio,
+                rotationDegrees = st.cropRotation
+            )
             st.copy(
                 cropZoom = clampedZoom,
-                cropShiftX = max(-dx, min(dx, newX)),
-                cropShiftY = max(-dy, min(dy, newY))
+                cropShiftX = sx,
+                cropShiftY = sy
             )
         }
     }
@@ -1747,25 +1757,42 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { st ->
             val clamped = zoom.coerceIn(1f, 3f)
             val factor = clamped / st.cropZoom
-            val dx = (clamped * max(1f, st.cropRatio) - 1f) / 2f
-            val dy = (clamped * max(1f, 1f / st.cropRatio) - 1f) / 2f
+            val (sx, sy) = ImageProcessor.clampShiftForRotation(
+                shiftX = st.cropShiftX * factor,
+                shiftY = st.cropShiftY * factor,
+                zoom = clamped,
+                ratio = st.cropRatio,
+                rotationDegrees = st.cropRotation
+            )
             st.copy(
                 cropZoom = clamped,
-                cropShiftX = max(-dx, min(dx, st.cropShiftX * factor)),
-                cropShiftY = max(-dy, min(dy, st.cropShiftY * factor))
+                cropShiftX = sx,
+                cropShiftY = sy
             )
         }
     }
 
-    fun rotateCrop90() {
-        transformCurrentCrop(rotateDegrees = 90f, flipHorizontal = false)
+    fun setCropRotation(degrees: Float) {
+        if (_ui.value.cropBusy) return
+        _ui.update { st ->
+            val clamped = if (degrees.isFinite()) degrees.coerceIn(-180f, 180f) else 0f
+            val normalized = if (clamped == -0f) 0f else clamped
+            val (sx, sy) = ImageProcessor.clampShiftForRotation(
+                shiftX = st.cropShiftX,
+                shiftY = st.cropShiftY,
+                zoom = st.cropZoom,
+                ratio = st.cropRatio,
+                rotationDegrees = normalized
+            )
+            st.copy(
+                cropRotation = normalized,
+                cropShiftX = sx,
+                cropShiftY = sy
+            )
+        }
     }
 
     fun flipCropHorizontal() {
-        transformCurrentCrop(rotateDegrees = 0f, flipHorizontal = true)
-    }
-
-    private fun transformCurrentCrop(rotateDegrees: Float, flipHorizontal: Boolean) {
         val st = _ui.value
         val src = st.cropBitmap ?: return
         if (st.cropBusy || src.isRecycled) return
@@ -1776,20 +1803,32 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val out = imageProcessor.transformBitmap(
                     source = src,
-                    rotateDegrees = rotateDegrees,
-                    flipHorizontal = flipHorizontal
+                    rotateDegrees = 0f,
+                    flipHorizontal = true
                 )
                 transformed = out
                 if (gen != cropGeneration.get()) return@launch
                 val newRatio = out.width.toFloat() / out.height.toFloat()
                 _ui.update { cur ->
-                    val dx = (cur.cropZoom * max(1f, newRatio) - 1f) / 2f
-                    val dy = (cur.cropZoom * max(1f, 1f / newRatio) - 1f) / 2f
+                    // 水平翻转等价于镜像位移并取反旋转角，确保旋转后仍按屏幕左右翻转。
+                    val flippedRot = when (val neg = -cur.cropRotation) {
+                        -0f -> 0f
+                        -180f -> 180f
+                        else -> neg.coerceIn(-180f, 180f)
+                    }
+                    val (sx, sy) = ImageProcessor.clampShiftForRotation(
+                        shiftX = -cur.cropShiftX,
+                        shiftY = cur.cropShiftY,
+                        zoom = cur.cropZoom,
+                        ratio = newRatio,
+                        rotationDegrees = flippedRot
+                    )
                     cur.copy(
                         cropBitmap = out,
                         cropRatio = newRatio,
-                        cropShiftX = max(-dx, min(dx, cur.cropShiftX)),
-                        cropShiftY = max(-dy, min(dy, cur.cropShiftY)),
+                        cropRotation = flippedRot,
+                        cropShiftX = sx,
+                        cropShiftY = sy,
                         cropTransformed = true
                     )
                 }
@@ -1826,7 +1865,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     ratio = st.cropRatio,
                     shiftX = st.cropShiftX,
                     shiftY = st.cropShiftY,
-                    frameStyle = st.frameStyle
+                    frameStyle = st.frameStyle,
+                    rotationDegrees = st.cropRotation
                 )
                 val createdId = worksRepo.addWorkPng(png, st.cropName)
                 val persisted = worksRepo.stateFlow.first()
@@ -1871,37 +1911,51 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(configuring = true) }
         viewModelScope.launch {
             try {
-                // 优先级：用户自己保存的配置 > 随包预置 > 内置默认值
+                // 自定义配置与随包内置服务彻底分离：
+                // savedUrl / savedModel / configured / aiModels 仅反映用户自己的配置；
+                // 内置服务仅通过 presetAvailable 暴露给创作页直接调用，不在设置页展示任何信息。
                 val persisted = worksRepo.stateFlow.first()
                 val saved = aiVault.readService()
-                val preset = if (saved == null) AiPreset.toServiceConfig() else null
-                val active = saved ?: preset
-                savedUrl = active?.url ?: AiProtocol.DEFAULT_URL
-                savedModel = active?.model ?: AiProtocol.DEFAULT_MODEL
-
-                // 模型列表 = 已保存的列表 ∪ 当前服务模型；选中项必须仍在列表内
-                val models = LocalWorksLogic.addModelName(
-                    LocalWorksLogic.normalizeModelNames(persisted.aiModels),
-                    savedModel
-                )
-                val activeModel = persisted.activeAiModel
-                    .takeIf { it in models }
-                    ?: savedModel
-                if (models != persisted.aiModels) runCatching { worksRepo.setAiModels(models) }
-                if (activeModel != persisted.activeAiModel) {
-                    runCatching { worksRepo.setActiveAiModel(activeModel) }
-                }
-
-                _ui.update {
-                    it.copy(
-                        configured = active != null,
-                        presetOnly = preset != null,
-                        savedUrl = savedUrl,
-                        // 创作页展示的「当前模型」必须与实际生效的一致，避免显示未生效的草稿。
-                        model = savedModel,
-                        aiModels = models,
-                        activeModel = activeModel
+                val presetAvailable = AiPreset.isAvailable
+                if (saved != null) {
+                    savedUrl = saved.url
+                    savedModel = saved.model
+                    val models = LocalWorksLogic.addModelName(
+                        LocalWorksLogic.normalizeModelNames(persisted.aiModels),
+                        savedModel
                     )
+                    val activeModel = persisted.activeAiModel
+                        .takeIf { it in models }
+                        ?: savedModel
+                    if (models != persisted.aiModels) runCatching { worksRepo.setAiModels(models) }
+                    if (activeModel != persisted.activeAiModel) {
+                        runCatching { worksRepo.setActiveAiModel(activeModel) }
+                    }
+                    _ui.update {
+                        it.copy(
+                            configured = true,
+                            presetAvailable = presetAvailable,
+                            usePresetModel = false,
+                            savedUrl = savedUrl,
+                            model = savedModel,
+                            aiModels = models,
+                            activeModel = activeModel
+                        )
+                    }
+                } else {
+                    savedUrl = ""
+                    savedModel = ""
+                    _ui.update {
+                        it.copy(
+                            configured = false,
+                            presetAvailable = presetAvailable,
+                            usePresetModel = presetAvailable,
+                            savedUrl = "",
+                            model = "",
+                            aiModels = emptyList(),
+                            activeModel = ""
+                        )
+                    }
                 }
             } catch (_: Throwable) {
                 note("请解锁手机后重新打开应用")
@@ -1911,19 +1965,16 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** 当前实际生效的生图服务：用户保存的配置优先，其次是随包预置。 */
-    private suspend fun resolveService(): AiServiceConfig? =
-        aiVault.readService() ?: AiPreset.toServiceConfig()
-
     fun showAiConfig() {
         val st = _ui.value
         if (st.configuring || st.generating) return
         cancelModelsFetch()
         _ui.update {
             it.copy(
+                // 未配置自定义服务时保持空白，绝不带出内置服务的地址或模型名。
                 address = savedUrl,
-                // 设置页展示创作页当前选中的模型，保存后即成为新的选中项
-                model = st.activeModel.ifBlank { savedModel },
+                model = "",
+                draftAiModels = if (savedUrl.isNotEmpty()) st.aiModels else emptyList(),
                 draftKey = "",
                 fetchingModels = false,
                 availableModels = emptyList(),
@@ -1938,6 +1989,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 draftKey = "",
+                draftAiModels = emptyList(),
                 fetchingModels = false,
                 availableModels = emptyList(),
                 modelsHint = "",
@@ -1955,11 +2007,16 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateAiAddress(v: String) {
-        if (_ui.value.address != v) cancelModelsFetch()
+        val prev = _ui.value.address
+        if (prev != v) cancelModelsFetch()
+        val prevEndpoint = AiProtocol.endpoint(prev)
+        val nextEndpoint = AiProtocol.endpoint(v)
+        val switchedServer = prevEndpoint.isNotEmpty() && nextEndpoint.isNotEmpty() && prevEndpoint != nextEndpoint
         _ui.update {
             val changed = it.address != v
             it.copy(
                 address = v,
+                draftAiModels = if (switchedServer) emptyList() else it.draftAiModels,
                 fetchingModels = if (changed) false else it.fetchingModels,
                 availableModels = if (changed) emptyList() else it.availableModels,
                 modelsHint = if (changed) "" else it.modelsHint
@@ -1969,16 +2026,58 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateAiModel(v: String) { _ui.update { it.copy(model = v.take(160)) } }
     fun updateAiDraftKey(v: String) { _ui.update { it.copy(draftKey = v) } }
-    fun selectAiModel(modelId: String) { _ui.update { it.copy(model = modelId.take(160)) } }
+
+    /** 将输入框里的模型名加入设置页草稿列表（保存后才会出现在创作页下拉框）。 */
+    fun addDraftAiModel() {
+        val normalized = _ui.value.model.trim()
+        if (!LocalWorksLogic.isValidModelName(normalized)) {
+            note("模型名称不能为空或包含空格，且不超过 ${LocalWorksLogic.MODEL_NAME_MAX_LENGTH} 个字符")
+            return
+        }
+        _ui.update {
+            it.copy(
+                draftAiModels = LocalWorksLogic.addModelName(it.draftAiModels, normalized),
+                model = ""
+            )
+        }
+    }
+
+    /** 勾选或取消勾选获取到的模型，决定是否添加到创作页下拉框。 */
+    fun toggleDraftAiModel(modelId: String) {
+        val normalized = modelId.trim()
+        if (!LocalWorksLogic.isValidModelName(normalized)) return
+        _ui.update { st ->
+            val next = if (normalized in st.draftAiModels) {
+                LocalWorksLogic.removeModelName(st.draftAiModels, normalized)
+            } else {
+                LocalWorksLogic.addModelName(st.draftAiModels, normalized)
+            }
+            st.copy(draftAiModels = next)
+        }
+    }
+
+    /** 从设置页已添加模型草稿列表中移除指定模型。 */
+    fun removeDraftAiModel(modelId: String) {
+        val normalized = modelId.trim()
+        _ui.update { st ->
+            st.copy(draftAiModels = LocalWorksLogic.removeModelName(st.draftAiModels, normalized))
+        }
+    }
 
     // ---------- 创作页模型选择 ----------
 
-    /** 切换创作页当前使用的生图模型（不改动已保存的服务配置）。 */
+    /** 切换创作页到随包内置的预置生图模型。 */
+    fun selectPresetModel() {
+        if (!_ui.value.presetAvailable) return
+        _ui.update { it.copy(usePresetModel = true) }
+    }
+
+    /** 切换创作页当前使用的自定义生图模型（不改动已保存的服务配置）。 */
     fun selectActiveModel(model: String) {
         val normalized = model.trim()
         if (!LocalWorksLogic.isValidModelName(normalized)) return
-        if (_ui.value.activeModel == normalized) return
-        _ui.update { it.copy(activeModel = normalized) }
+        if (_ui.value.activeModel == normalized && !_ui.value.usePresetModel) return
+        _ui.update { it.copy(activeModel = normalized, usePresetModel = false) }
         viewModelScope.launch {
             try {
                 worksRepo.setActiveAiModel(normalized)
@@ -1986,50 +2085,6 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 throw ce
             } catch (_: Throwable) {
                 note("模型切换保存失败，请重试")
-            }
-        }
-    }
-
-    /** 手动添加一个模型并立即选中。 */
-    fun addAiModel(raw: String) {
-        val normalized = raw.trim()
-        if (!LocalWorksLogic.isValidModelName(normalized)) {
-            note("模型名称不能为空或包含空格，且不超过 ${LocalWorksLogic.MODEL_NAME_MAX_LENGTH} 个字符")
-            return
-        }
-        val next = LocalWorksLogic.addModelName(_ui.value.aiModels, normalized)
-        _ui.update { it.copy(aiModels = next, activeModel = normalized) }
-        viewModelScope.launch {
-            try {
-                worksRepo.setAiModels(next)
-                worksRepo.setActiveAiModel(normalized)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                note("模型保存失败，请重试")
-            }
-        }
-    }
-
-    /** 从列表中移除一个模型；至少保留一个，移除当前选中项时自动改选第一个。 */
-    fun removeAiModel(model: String) {
-        val normalized = model.trim()
-        val next = LocalWorksLogic.removeModelName(_ui.value.aiModels, normalized)
-        if (next.size == _ui.value.aiModels.size) return
-        if (next.isEmpty()) {
-            note("至少保留一个模型")
-            return
-        }
-        val nextActive = if (_ui.value.activeModel == normalized) next.first() else _ui.value.activeModel
-        _ui.update { it.copy(aiModels = next, activeModel = nextActive) }
-        viewModelScope.launch {
-            try {
-                worksRepo.setAiModels(next)
-                worksRepo.setActiveAiModel(nextActive)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Throwable) {
-                note("模型保存失败，请重试")
             }
         }
     }
@@ -2066,14 +2121,9 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 var key = st.draftKey.trim()
                 if (key.isEmpty()) {
-                    // 留空时沿用同一地址下已有的密钥：本机保存的优先，其次是随包预置
+                    // 留空时仅沿用用户自己在同一地址下保存的密钥，绝不复用内置密钥。
                     val prev = aiVault.readService()
-                    val preset = AiPreset.toServiceConfig()
-                    val reuse = when {
-                        prev != null && prev.url == normalizedEndpoint -> prev.key
-                        preset != null && preset.url == normalizedEndpoint -> preset.key
-                        else -> null
-                    }
+                    val reuse = if (prev != null && prev.url == normalizedEndpoint) prev.key else null
                     if (reuse == null) {
                         if (token == modelsToken.get()) {
                             _ui.update { it.copy(modelsHint = "请先填写 API Key（更换服务地址后需重新填写）") }
@@ -2101,9 +2151,9 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         } else {
                             val imageCount = res.models.count { AiProtocol.isLikelyImageModel(it) }
                             val summary = if (imageCount > 0) {
-                                "已获取 ${res.models.size} 个模型（优先置顶 $imageCount 个生图模型）"
+                                "已获取 ${res.models.size} 个模型（置顶 $imageCount 个生图），勾选添加到创作页"
                             } else {
-                                "已获取 ${res.models.size} 个模型，点击下方选用"
+                                "已获取 ${res.models.size} 个模型，勾选添加到创作页"
                             }
                             _ui.update {
                                 it.copy(
@@ -2142,22 +2192,35 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         val st = _ui.value
         if (st.configuring) return
         val url = AiProtocol.endpoint(st.address)
-        val model = st.model.trim()
+        val typedModel = st.model.trim()
         if (url.isEmpty()) { note("请填写有效的 HTTPS 地址，不含参数"); return }
-        if (model.isEmpty() || model.any { it.isWhitespace() }) { note("请填写正确的模型名称"); return }
+        if (typedModel.isNotEmpty() && !LocalWorksLogic.isValidModelName(typedModel)) {
+            note("请填写正确的模型名称")
+            return
+        }
+        val normalizedDrafts = LocalWorksLogic.normalizeModelNames(st.draftAiModels)
+        val nextModels = if (typedModel.isNotEmpty()) {
+            LocalWorksLogic.addModelName(normalizedDrafts, typedModel)
+        } else {
+            normalizedDrafts
+        }
+        if (nextModels.isEmpty()) {
+            note("请至少添加或填写一个生图模型")
+            return
+        }
+        val primaryModel = when {
+            typedModel.isNotEmpty() -> typedModel
+            st.activeModel in nextModels -> st.activeModel
+            else -> nextModels.first()
+        }
         _ui.update { it.copy(configuring = true) }
         viewModelScope.launch {
             try {
                 var key = st.draftKey.trim()
                 if (key.isEmpty()) {
-                    // 留空时沿用同一地址下已有的密钥：本机保存的优先，其次是随包预置
+                    // 留空时仅沿用用户自己在同一地址下保存的密钥，绝不复用内置密钥。
                     val prev = aiVault.readService()
-                    val preset = AiPreset.toServiceConfig()
-                    val reuse = when {
-                        prev != null && prev.url == url -> prev.key
-                        preset != null && preset.url == url -> preset.key
-                        else -> null
-                    }
+                    val reuse = if (prev != null && prev.url == url) prev.key else null
                     if (reuse == null) {
                         note("首次配置或更换服务地址时请填写密钥")
                         return@launch
@@ -2165,29 +2228,23 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     key = reuse
                 }
                 if (!AiProtocol.isValidKey(key)) { note("请检查密钥长度和空格"); return@launch }
-                aiVault.storeService(AiServiceConfig(url = url, model = model, key = key))
-                // 换了服务地址就重置模型列表，避免把上一个服务的模型带到新服务上
-                val urlChanged = savedUrl != url
-                val nextModels = if (urlChanged) {
-                    listOf(model)
-                } else {
-                    LocalWorksLogic.addModelName(_ui.value.aiModels, model)
-                }
+                aiVault.storeService(AiServiceConfig(url = url, model = primaryModel, key = key))
                 savedUrl = url
-                savedModel = model
+                savedModel = primaryModel
                 _ui.update {
                     it.copy(
                         configured = true,
-                        presetOnly = false,
+                        usePresetModel = false,
                         savedUrl = url,
                         feedback = "",
                         aiModels = nextModels,
-                        activeModel = model
+                        draftAiModels = emptyList(),
+                        activeModel = primaryModel
                     )
                 }
                 runCatching {
                     worksRepo.setAiModels(nextModels)
-                    worksRepo.setActiveAiModel(model)
+                    worksRepo.setActiveAiModel(primaryModel)
                 }
                 closeAiConfig()
                 note("已安全保存，生成时才会验证密钥")
@@ -2200,16 +2257,11 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun requestClearAiService() {
-        val hasPreset = AiPreset.isAvailable
         _ui.update {
             it.copy(
                 dialog = ConfirmDialogState(
                     title = "清除 AI 服务设置？",
-                    message = if (hasPreset) {
-                        "将移除本机保存的密钥、地址和模型，不影响已有作品。清除后会恢复为随包预置的生图服务。"
-                    } else {
-                        "将移除本机保存的密钥、地址和模型，不影响已有作品。"
-                    },
+                    message = "将移除本机保存的密钥、地址和模型，不影响已有作品。",
                     confirmLabel = "确认清除",
                     destructive = true,
                     onConfirm = { clearAiService() }
@@ -2224,27 +2276,26 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 aiVault.forgetService()
-                // 清除自定义配置后回到随包预置；没有预置才真正变成「未配置」
-                val preset = AiPreset.toServiceConfig()
-                savedUrl = preset?.url ?: AiProtocol.DEFAULT_URL
-                savedModel = preset?.model ?: AiProtocol.DEFAULT_MODEL
-                val nextModels = listOfNotNull(preset?.model)
-                val nextActive = preset?.model.orEmpty()
+                val presetAvailable = AiPreset.isAvailable
+                savedUrl = ""
+                savedModel = ""
                 _ui.update {
                     it.copy(
-                        configured = preset != null,
-                        presetOnly = preset != null,
-                        savedUrl = savedUrl,
-                        aiModels = nextModels,
-                        activeModel = nextActive
+                        configured = false,
+                        presetAvailable = presetAvailable,
+                        usePresetModel = presetAvailable,
+                        savedUrl = "",
+                        aiModels = emptyList(),
+                        draftAiModels = emptyList(),
+                        activeModel = ""
                     )
                 }
                 runCatching {
-                    worksRepo.setAiModels(nextModels)
-                    worksRepo.setActiveAiModel(nextActive)
+                    worksRepo.setAiModels(emptyList())
+                    worksRepo.setActiveAiModel("")
                 }
                 closeAiConfig()
-                note(if (preset != null) "已清除自定义配置，恢复预置生图服务" else "已清除本机 AI 配置")
+                note("已清除本机 AI 配置")
             } catch (_: Throwable) {
                 note("未能清除配置")
             } finally {
@@ -2256,7 +2307,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     fun generateAiImage() {
         val st = _ui.value
         if (st.generating || st.cropBusy || st.configuring) return
-        if (!st.configured) { showAiConfig(); return }
+        val usePreset = st.presetAvailable && (st.usePresetModel || !st.configured)
+        if (!usePreset && !st.configured) { showAiConfig(); return }
         if (st.idea.trim().isEmpty()) { _ui.update { it.copy(feedback = "请先描述你想要的画面") }; return }
         val options = st.aiOptions
         val prompt = AiProtocol.buildPrompt(
@@ -2268,16 +2320,24 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update { it.copy(generating = true, feedback = "正在生成（${options.size.shortLabel}），请稍候…") }
         viewModelScope.launch {
             try {
-                val svc = resolveService()
-                if (svc == null || svc.url != savedUrl || AiProtocol.endpoint(svc.url) != svc.url) {
-                    _ui.update { it.copy(feedback = "请重新配置 AI 服务") }
+                val svc = if (usePreset) AiPreset.toServiceConfig() else aiVault.readService()
+                if (svc == null || AiProtocol.endpoint(svc.url) != svc.url || (!usePreset && svc.url != savedUrl)) {
+                    _ui.update {
+                        it.copy(
+                            feedback = if (usePreset) "内置生图服务暂不可用，请在设置中配置自定义服务" else "请重新配置 AI 服务"
+                        )
+                    }
                     return@launch
                 }
-                // 创作页选中的模型优先；没有选中项时回退到配置里保存的模型
-                val chosenModel = st.activeModel.trim()
-                    .takeIf { LocalWorksLogic.isValidModelName(it) }
-                    ?: svc.model
-                val effective = svc.copy(model = chosenModel)
+                val effective = if (usePreset) {
+                    svc
+                } else {
+                    // 创作页选中的模型优先；没有选中项时回退到配置里保存的模型
+                    val chosenModel = st.activeModel.trim()
+                        .takeIf { LocalWorksLogic.isValidModelName(it) }
+                        ?: svc.model
+                    svc.copy(model = chosenModel)
+                }
                 when (val res = aiClient.generate(effective, prompt, options) {
                     _ui.update { it.copy(feedback = "正在读取图片…") }
                 }) {

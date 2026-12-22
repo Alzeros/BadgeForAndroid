@@ -8,16 +8,20 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -34,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
@@ -51,12 +56,10 @@ import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.formatStorageSize
-import com.pengtou.badgelite.ui.theme.BackLinkButton
 import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.BadgeTextField
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SegmentedControl
-import com.pengtou.badgelite.ui.theme.SettingRow
 import com.pengtou.badgelite.ui.theme.SettingTile
 import com.pengtou.badgelite.ui.theme.WorkCircleImage
 import com.pengtou.badgelite.ui.theme.insetBorder
@@ -64,10 +67,6 @@ import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 
 @Composable
 fun ColumnScope.CastPanelScreen(state: BadgeUiState, vm: BadgeViewModel) {
-    Box(modifier = Modifier.fillMaxWidth()) {
-        BackLinkButton { vm.closeCast() }
-    }
-    Text("万人同频", fontSize = 25.sp, color = BadgeColors.TextPrimary)
     if (state.castImageId >= 0) {
         WorkCircleImage(id = state.castImageId, photos = state.photos, modifier = Modifier.fillMaxWidth(0.72f))
     }
@@ -91,6 +90,29 @@ fun ColumnScope.CastPanelScreen(state: BadgeUiState, vm: BadgeViewModel) {
 }
 
 @Composable
+fun AiConfigStatusBadge(state: BadgeUiState) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (state.configured) BadgeColors.StyleActive else BadgeColors.SecondarySurface)
+            .border(
+                width = 1.dp,
+                color = if (state.configured) BadgeColors.StyleActiveBorder else BadgeColors.PanelBorder,
+                shape = RoundedCornerShape(999.dp)
+            )
+            .padding(horizontal = 10.dp, vertical = 4.dp)
+    ) {
+        Text(
+            text = if (state.configured) "已配置" else "未配置",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (state.configured) BadgeColors.StyleActiveText else BadgeColors.Muted
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
     var showKey by rememberSaveable { mutableStateOf(false) }
     var modelPickerOpen by rememberSaveable { mutableStateOf(false) }
@@ -99,135 +121,80 @@ fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
     val cardShape = RoundedCornerShape(16.dp)
     val busy = state.configuring || state.fetchingModels
 
-    // 标题行：返回、标题、配置状态压在同一行，省掉单独的一行返回按钮
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        BackLinkButton(label = "‹", enabled = !state.configuring) { vm.closeAiConfig() }
-        Text(
-            text = "AI 服务设置",
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold,
-            color = BadgeColors.TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(999.dp))
-                .background(if (state.configured) BadgeColors.StyleActive else BadgeColors.SecondarySurface)
-                .border(
-                    width = 1.dp,
-                    color = if (state.configured) BadgeColors.StyleActiveBorder else BadgeColors.PanelBorder,
-                    shape = RoundedCornerShape(999.dp)
-                )
-                .padding(horizontal = 10.dp, vertical = 4.dp)
-        ) {
-            Text(
-                text = when {
-                    state.presetOnly -> "预置"
-                    state.configured -> "已配置"
-                    else -> "未配置"
-                },
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (state.configured) BadgeColors.StyleActiveText else BadgeColors.Muted
-            )
-        }
-    }
-
-    // 分组卡片 1：接口与密钥（标签与输入框同行，进一步压缩纵向空间）
+    // 分组卡片 1：接口与密钥（标签在输入框上方、整行宽度，避免长地址被截断）
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(cardShape)
             .background(BadgeColors.Panels)
             .border(1.dp, BadgeColors.PanelBorder, cardShape)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = "服务地址",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = BadgeColors.Muted,
-                modifier = Modifier.width(58.dp)
-            )
-            BadgeTextField(
-                value = state.address,
-                onValueChange = { vm.updateAiAddress(it) },
-                placeholder = "https://example.com/v1",
-                enabled = !busy,
-                modifier = Modifier.weight(1f),
-                inset = true
-            )
-        }
         Text(
-            text = when {
-                state.address.isBlank() -> "填写 OpenAI 兼容 HTTPS 地址，可只填到 /v1"
-                normalizedEndpoint.isEmpty() -> "地址格式无效，请使用不含参数的 HTTPS 链接"
-                else -> "生图接口：$normalizedEndpoint"
-            },
-            fontSize = 12.sp,
-            color = if (state.address.isNotBlank() && normalizedEndpoint.isEmpty()) BadgeColors.Danger else BadgeColors.Muted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
+            text = "服务地址",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = BadgeColors.Muted
         )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text(
-                text = "API Key",
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = BadgeColors.Muted,
-                modifier = Modifier.width(58.dp)
-            )
-            BadgeTextField(
-                value = state.draftKey,
-                onValueChange = { vm.updateAiDraftKey(it) },
-                placeholder = if (sameSavedEndpoint) "留空保留原密钥" else "粘贴服务密钥（sk-…）",
-                enabled = !busy,
-                modifier = Modifier.weight(1f),
-                inset = true,
-                visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
-                trailingIcon = {
-                    TextButton(
-                        enabled = !busy,
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                        onClick = { showKey = !showKey }
-                    ) {
-                        Text(
-                            text = if (showKey) "隐藏" else "显示",
-                            fontSize = 13.sp,
-                            color = BadgeColors.Pink
-                        )
-                    }
-                }
-            )
+        BadgeTextField(
+            value = state.address,
+            onValueChange = { vm.updateAiAddress(it) },
+            placeholder = "https://example.com/v1",
+            enabled = !busy,
+            inset = true
+        )
+        val addressTrimmed = state.address.trim()
+        val addressHint = when {
+            addressTrimmed.isEmpty() -> "填写 OpenAI 兼容 HTTPS 地址，可只填到 /v1"
+            normalizedEndpoint.isEmpty() -> "地址格式无效，请使用不含参数的 HTTPS 链接"
+            normalizedEndpoint != addressTrimmed -> "生图接口：$normalizedEndpoint"
+            else -> ""
         }
-        if (sameSavedEndpoint && state.draftKey.isEmpty()) {
+        if (addressHint.isNotEmpty()) {
             Text(
-                text = if (state.presetOnly) {
-                    "当前使用随包预置的生图服务，无需填写；保存后会改为本机配置"
-                } else {
-                    "密钥已加密保存在本机，更换服务地址后需重新填写"
-                },
+                text = addressHint,
                 fontSize = 12.sp,
-                color = BadgeColors.Muted,
+                color = if (addressTrimmed.isNotEmpty() && normalizedEndpoint.isEmpty()) BadgeColors.Danger else BadgeColors.Muted,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        Text(
+            text = "API Key",
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = BadgeColors.Muted,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+        BadgeTextField(
+            value = state.draftKey,
+            onValueChange = { vm.updateAiDraftKey(it) },
+            placeholder = if (sameSavedEndpoint) "留空保留原密钥" else "粘贴服务密钥（sk-…）",
+            enabled = !busy,
+            inset = true,
+            visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                TextButton(
+                    enabled = !busy,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    onClick = { showKey = !showKey }
+                ) {
+                    Text(
+                        text = if (showKey) "隐藏" else "显示",
+                        fontSize = 13.sp,
+                        color = BadgeColors.Pink
+                    )
+                }
+            }
+        )
+        if (sameSavedEndpoint && state.draftKey.isEmpty()) {
+            Text(
+                text = "密钥已加密保存在本机，更换服务地址后需重新填写",
+                fontSize = 12.sp,
+                color = BadgeColors.Muted,
+                lineHeight = 17.sp
             )
         }
     }
@@ -276,13 +243,77 @@ fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
             }
         }
 
-        BadgeTextField(
-            value = state.model,
-            onValueChange = { vm.updateAiModel(it) },
-            placeholder = AiProtocol.DEFAULT_MODEL,
-            enabled = !state.configuring,
-            inset = true
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            BadgeTextField(
+                value = state.model,
+                onValueChange = { vm.updateAiModel(it) },
+                placeholder = "输入模型名后点添加",
+                enabled = !state.configuring,
+                inset = true,
+                modifier = Modifier.weight(1f)
+            )
+            Button(
+                onClick = { vm.addDraftAiModel() },
+                enabled = !state.configuring && state.model.trim().isNotEmpty(),
+                shape = RoundedCornerShape(10.dp),
+                border = insetBorder(),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BadgeColors.InsetSurface,
+                    contentColor = BadgeColors.Pink,
+                    disabledContainerColor = BadgeColors.InsetSurface.copy(alpha = 0.55f),
+                    disabledContentColor = BadgeColors.Muted
+                ),
+                modifier = Modifier.height(48.dp)
+            ) {
+                Text("添加", fontSize = 13.sp, fontWeight = FontWeight.Medium, maxLines = 1, softWrap = false)
+            }
+        }
+
+        if (state.draftAiModels.isNotEmpty()) {
+            Text(
+                text = "已添加到创作页（${state.draftAiModels.size}）· 保存后出现在下拉框",
+                fontSize = 12.sp,
+                color = BadgeColors.Muted
+            )
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                state.draftAiModels.forEach { modelId ->
+                    val chipShape = RoundedCornerShape(9.dp)
+                    Row(
+                        modifier = Modifier
+                            .clip(chipShape)
+                            .background(BadgeColors.StyleActive)
+                            .border(1.dp, BadgeColors.StyleActiveBorder, chipShape)
+                            .clickable(enabled = !state.configuring) { vm.removeDraftAiModel(modelId) }
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Text(
+                            text = modelId,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = BadgeColors.StyleActiveText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "×",
+                            fontSize = 13.sp,
+                            color = BadgeColors.Pink
+                        )
+                    }
+                }
+            }
+        }
 
         if (state.modelsHint.isNotEmpty()) {
             Text(
@@ -298,19 +329,19 @@ fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
             val previewModels = remember(state.availableModels) { state.availableModels.take(4) }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 previewModels.forEach { modelId ->
-                    val selected = state.model.trim() == modelId
+                    val added = modelId in state.draftAiModels
                     val itemShape = RoundedCornerShape(10.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(itemShape)
-                            .background(if (selected) BadgeColors.StyleActive else BadgeColors.InsetSurface)
+                            .background(if (added) BadgeColors.StyleActive else BadgeColors.InsetSurface)
                             .border(
                                 width = 1.dp,
-                                color = if (selected) BadgeColors.StyleActiveBorder else BadgeColors.InsetBorder,
+                                color = if (added) BadgeColors.StyleActiveBorder else BadgeColors.InsetBorder,
                                 shape = itemShape
                             )
-                            .clickable(enabled = !state.configuring) { vm.selectAiModel(modelId) }
+                            .clickable(enabled = !state.configuring) { vm.toggleDraftAiModel(modelId) }
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -318,8 +349,8 @@ fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
                         Text(
                             text = modelId,
                             fontSize = 13.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) BadgeColors.StyleActiveText else BadgeColors.TextMain,
+                            fontWeight = if (added) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (added) BadgeColors.StyleActiveText else BadgeColors.TextMain,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
@@ -331,14 +362,12 @@ fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
                                 color = BadgeColors.Pink
                             )
                         }
-                        if (selected) {
-                            Text(
-                                text = "✓",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = BadgeColors.Pink
-                            )
-                        }
+                        Text(
+                            text = if (added) "✓ 已添加" else "+ 添加",
+                            fontSize = 12.sp,
+                            fontWeight = if (added) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (added) BadgeColors.Pink else BadgeColors.Muted
+                        )
                     }
                 }
                 if (state.availableModels.size > previewModels.size) {
@@ -359,13 +388,12 @@ fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
         }
     }
 
-    // 底部操作：清除与保存并排，不再单独占一行。
-    // 仅使用预置服务时本机没有可清除的自定义配置，隐藏清除入口。
+    // 底部操作：仅在用户保存过自定义配置时显示「清除配置」
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        val showClear = state.configured && !state.presetOnly
+        val showClear = state.configured
         if (showClear) {
             Button(
                 onClick = { vm.requestClearAiService() },
@@ -402,11 +430,8 @@ fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
     if (modelPickerOpen && state.availableModels.isNotEmpty()) {
         AiModelPickerDialog(
             models = state.availableModels,
-            currentModel = state.model.trim(),
-            onSelect = {
-                vm.selectAiModel(it)
-                modelPickerOpen = false
-            },
+            selectedModels = state.draftAiModels,
+            onToggle = { vm.toggleDraftAiModel(it) },
             onDismiss = { modelPickerOpen = false }
         )
     }
@@ -415,8 +440,8 @@ fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
 @Composable
 private fun AiModelPickerDialog(
     models: List<String>,
-    currentModel: String,
-    onSelect: (String) -> Unit,
+    selectedModels: List<String>,
+    onToggle: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     var search by remember { mutableStateOf("") }
@@ -439,7 +464,7 @@ private fun AiModelPickerDialog(
         textContentColor = BadgeColors.TextMain,
         title = {
             Text(
-                text = "选择生图模型（${models.size}）",
+                text = "勾选要添加的模型（已选 ${selectedModels.size}）",
                 fontSize = 18.sp,
                 fontWeight = FontWeight.SemiBold
             )
@@ -477,11 +502,11 @@ private fun AiModelPickerDialog(
                             .heightIn(max = 300.dp)
                     ) {
                         items(filtered, key = { it }) { modelId ->
-                            val active = modelId == currentModel
+                            val added = modelId in selectedModels
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onSelect(modelId) }
+                                    .clickable { onToggle(modelId) }
                                     .padding(vertical = 11.dp, horizontal = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -489,8 +514,8 @@ private fun AiModelPickerDialog(
                                 Text(
                                     text = modelId,
                                     fontSize = 14.sp,
-                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (active) BadgeColors.Pink else BadgeColors.TextMain,
+                                    fontWeight = if (added) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (added) BadgeColors.Pink else BadgeColors.TextMain,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f)
@@ -498,9 +523,12 @@ private fun AiModelPickerDialog(
                                 if (AiProtocol.isLikelyImageModel(modelId)) {
                                     Text("生图", fontSize = 11.sp, color = BadgeColors.Pink)
                                 }
-                                if (active) {
-                                    Text("✓", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = BadgeColors.Pink)
-                                }
+                                Text(
+                                    text = if (added) "✓ 已添加" else "+ 添加",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (added) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (added) BadgeColors.Pink else BadgeColors.Muted
+                                )
                             }
                             HorizontalDivider(color = BadgeColors.InsetBorder.copy(alpha = 0.5f))
                         }
@@ -510,7 +538,7 @@ private fun AiModelPickerDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {
-                Text("关闭", color = BadgeColors.Muted)
+                Text("完成", color = BadgeColors.Pink)
             }
         }
     )
@@ -552,61 +580,129 @@ fun ColumnScope.TapPlaceholderScreen() {
 @Composable
 fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
     var themePickerOpen by rememberSaveable { mutableStateOf(false) }
+    val heroShape = RoundedCornerShape(16.dp)
+    val groupShape = RoundedCornerShape(16.dp)
+    val bat = state.status?.battery ?: -1
+    val deviceTitle = when {
+        state.connected -> state.selectedName.ifEmpty { "已连接的吧唧" }
+        state.bound.isNotEmpty() -> state.selectedName.ifEmpty { "已绑定的吧唧" }
+        else -> "我的设备"
+    }
+    val deviceSubtitle = when {
+        state.connected -> if (bat >= 0) "已连接 · 电量 $bat%" else "已连接 · 点击管理设备"
+        state.bound.isNotEmpty() -> "离线 · 点击查看或重新连接"
+        else -> "点击搜索并配对附近的吧唧"
+    }
 
-    SettingRow("我的设备", if (state.connected) "已连接" else "未连接", height = 56.dp) { vm.openDevice() }
-    SettingRow(
-        "AI 服务设置",
-        when {
-            state.generating -> "生成中"
-            state.presetOnly -> "预置可用"
-            state.configured -> "已配置"
-            else -> "未配置"
-        },
-        enabled = !state.configuring && !state.generating,
-        height = 56.dp
-    ) { vm.showAiConfig() }
-
-    val themeRowShape = RoundedCornerShape(14.dp)
+    // 设备状态入口卡：承接顶部标题，避免下方列表悬在空屏中央
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(56.dp)
-            .clip(themeRowShape)
+            .clip(heroShape)
             .background(BadgeColors.Panels)
-            .border(1.dp, BadgeColors.PanelBorder, themeRowShape)
-            .clickable { themePickerOpen = !themePickerOpen }
-            .padding(horizontal = 17.dp),
+            .border(1.dp, BadgeColors.PanelBorder, heroShape)
+            .clickable { vm.openDevice() }
+            .padding(horizontal = 15.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        Text(
-            text = "外观主题",
-            fontSize = 16.sp,
-            color = BadgeColors.TextMain,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        Text(
-            text = "${state.themeMode.label}  ${if (themePickerOpen) "−" else "›"}",
-            fontSize = 14.sp,
-            color = BadgeColors.Muted,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-    if (themePickerOpen) {
-        val modes = AppThemeMode.entries
-        SegmentedControl(
-            labels = modes.map { it.label },
-            selectedIndex = modes.indexOf(state.themeMode).coerceAtLeast(0),
-            onSelect = { idx -> vm.setThemeMode(modes[idx]) }
-        )
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(if (state.connected) BadgeColors.StyleActive else BadgeColors.SecondarySurface),
+            contentAlignment = Alignment.Center
+        ) {
+            Image(
+                painter = painterResource(R.drawable.ic_device),
+                contentDescription = null,
+                modifier = Modifier.size(34.dp).alpha(if (state.connected) 1f else 0.78f)
+            )
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = deviceTitle,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = BadgeColors.TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = deviceSubtitle,
+                fontSize = 12.sp,
+                color = BadgeColors.Muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (state.connected) BadgeColors.StyleActive else BadgeColors.InsetSurface)
+                .border(
+                    width = 1.dp,
+                    color = if (state.connected) BadgeColors.StyleActiveBorder else BadgeColors.InsetBorder,
+                    shape = RoundedCornerShape(999.dp)
+                )
+                .padding(horizontal = 10.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = if (state.connected) "已连接" else if (state.bound.isNotEmpty()) "重连" else "去连接",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (state.connected) BadgeColors.StyleActiveText else BadgeColors.Pink
+            )
+        }
     }
 
-    SettingRow("家长守护", "未接入", height = 56.dp) { vm.note("内容审核与使用时段尚未接入") }
-    SettingRow("隐私与数据", "本机存储", height = 56.dp) { vm.openPrivacyPage() }
+    // 分组 1：偏好与服务
+    MineSectionLabel("偏好与服务")
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(groupShape)
+            .background(BadgeColors.Panels)
+            .border(1.dp, BadgeColors.PanelBorder, groupShape)
+    ) {
+        GroupedSettingRow(
+            label = "AI 服务设置",
+            value = when {
+                state.generating -> "生成中"
+                state.configured -> "已配置"
+                else -> "未配置"
+            },
+            enabled = !state.configuring && !state.generating
+        ) { vm.showAiConfig() }
+        MineGroupDivider()
+        GroupedSettingRow(
+            label = "外观主题",
+            value = state.themeMode.label,
+            indicator = if (themePickerOpen) "−" else "›"
+        ) { themePickerOpen = !themePickerOpen }
+        if (themePickerOpen) {
+            val modes = AppThemeMode.entries
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 14.dp, bottom = 12.dp)
+            ) {
+                SegmentedControl(
+                    labels = modes.map { it.label },
+                    selectedIndex = modes.indexOf(state.themeMode).coerceAtLeast(0),
+                    onSelect = { idx -> vm.setThemeMode(modes[idx]) },
+                    inset = true,
+                    itemHeight = 38.dp
+                )
+            }
+        }
+    }
+
+    // 分组 2：安全与关于
+    MineSectionLabel("安全与关于")
     val updateValue = when {
         state.updateChecking -> "检查中…"
         state.updateDownloading -> "下载中 ${state.updateProgress}%"
@@ -614,12 +710,30 @@ fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
         state.updateChecked -> "已是最新"
         else -> "点击检查"
     }
-    SettingRow(
-        "检查更新",
-        updateValue,
-        enabled = !state.updateChecking && !state.updateDownloading,
-        height = 56.dp
-    ) { vm.checkUpdate() }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(groupShape)
+            .background(BadgeColors.Panels)
+            .border(1.dp, BadgeColors.PanelBorder, groupShape)
+    ) {
+        GroupedSettingRow(
+            label = "家长守护",
+            value = "未接入"
+        ) { vm.note("内容审核与使用时段尚未接入") }
+        MineGroupDivider()
+        GroupedSettingRow(
+            label = "隐私与数据",
+            value = "本机存储"
+        ) { vm.openPrivacyPage() }
+        MineGroupDivider()
+        GroupedSettingRow(
+            label = "检查更新",
+            value = updateValue,
+            enabled = !state.updateChecking && !state.updateDownloading
+        ) { vm.checkUpdate() }
+    }
+
     Text(
         text = "当前版本 v${BuildConfig.VERSION_NAME}",
         color = BadgeColors.Muted,
@@ -627,8 +741,66 @@ fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
         textAlign = TextAlign.Center,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 6.dp)
+            .padding(top = 10.dp)
     )
+}
+
+@Composable
+private fun ColumnScope.MineSectionLabel(text: String) {
+    Text(
+        text = text,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+        color = BadgeColors.Muted,
+        modifier = Modifier
+            .align(Alignment.Start)
+            .padding(start = 6.dp, top = 6.dp)
+    )
+}
+
+@Composable
+private fun MineGroupDivider() {
+    HorizontalDivider(
+        color = BadgeColors.InsetBorder.copy(alpha = 0.45f),
+        modifier = Modifier.padding(horizontal = 16.dp)
+    )
+}
+
+@Composable
+private fun GroupedSettingRow(
+    label: String,
+    value: String,
+    indicator: String = "›",
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(54.dp)
+            .alpha(if (enabled) 1f else 0.5f)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = label,
+            fontSize = 15.sp,
+            color = BadgeColors.TextMain,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "$value  $indicator",
+            fontSize = 14.sp,
+            color = BadgeColors.Muted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }
 
 @Composable
@@ -640,24 +812,6 @@ fun ColumnScope.PrivacyDataScreen(
     val stats = state.storageStats
     val busy = state.storageBusy || state.operation || state.sending
     val cardShape = RoundedCornerShape(14.dp)
-
-    // 标题行：返回与标题同行
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        BackLinkButton(label = "‹", enabled = !state.storageBusy) { vm.closePrivacyPage() }
-        Text(
-            text = "隐私与数据",
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Bold,
-            color = BadgeColors.TextPrimary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-    }
 
     // 本机数据处理说明：四条原则压成 2×2 网格
     Column(
@@ -676,38 +830,38 @@ fun ColumnScope.PrivacyDataScreen(
             color = BadgeColors.TextPrimary
         )
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             PrivacyCell(
                 title = "相册与作品",
                 detail = "仅本机裁剪保存，不上传",
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).fillMaxHeight()
             )
             PrivacyCell(
                 title = "AI 密钥",
                 detail = "硬件密钥库加密保存",
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).fillMaxHeight()
             )
         }
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             PrivacyCell(
                 title = "设备连接",
                 detail = "仅手机与已配对吧唧",
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).fillMaxHeight()
             )
             PrivacyCell(
                 title = "版本更新",
                 detail = "仅拉取公开版本与安装包",
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).fillMaxHeight()
             )
         }
     }
 
-    // 本机存储占用：三项并排成一行
+    // 本机存储占用：三项并排成一行，等高对齐
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -736,26 +890,26 @@ fun ColumnScope.PrivacyDataScreen(
             )
         }
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().height(IntrinsicSize.Min),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             StorageStatCell(
                 label = "自建作品",
                 value = "${stats.workCount} 张",
                 sub = formatStorageSize(stats.worksBytes),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).fillMaxHeight()
             )
             StorageStatCell(
                 label = "预览缓存",
                 value = "${stats.previewCacheCount} 张",
                 sub = formatStorageSize(stats.previewCacheBytes),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f).fillMaxHeight()
             )
             StorageStatCell(
                 label = "更新包",
                 value = formatStorageSize(stats.updateCacheBytes),
-                sub = "",
-                modifier = Modifier.weight(1f)
+                sub = if (stats.updateCacheBytes > 0L) "可清理" else "无文件",
+                modifier = Modifier.weight(1f).fillMaxHeight()
             )
         }
     }
@@ -784,12 +938,8 @@ fun ColumnScope.PrivacyDataScreen(
     ) {
         SettingTile(
             label = "清除 AI 密钥",
-            value = when {
-                state.presetOnly -> "使用预置"
-                state.configured -> "已保存"
-                else -> "未配置"
-            },
-            enabled = state.configured && !state.presetOnly && !state.configuring && !state.generating,
+            value = if (state.configured) "已保存" else "未配置",
+            enabled = state.configured && !state.configuring && !state.generating,
             modifier = Modifier.weight(1f)
         ) { vm.requestClearAiService() }
         SettingTile(

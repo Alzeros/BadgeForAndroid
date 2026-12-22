@@ -1,5 +1,6 @@
 package com.pengtou.badgelite.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -20,21 +21,17 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -68,6 +65,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pengtou.badgelite.R
 import com.pengtou.badgelite.data.image.BadgeFrameStyle
+import com.pengtou.badgelite.data.image.ImageProcessor
 import com.pengtou.badgelite.protocol.AiGenerateOptions
 import com.pengtou.badgelite.protocol.AiImageQuality
 import com.pengtou.badgelite.protocol.AiImageShape
@@ -77,12 +75,13 @@ import com.pengtou.badgelite.protocol.AiWatermarkMode
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.theme.BadgeColors
+import com.pengtou.badgelite.ui.theme.BadgeSlider
 import com.pengtou.badgelite.ui.theme.BadgeTextField
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SegmentedControl
-import com.pengtou.badgelite.ui.theme.insetBorder
 import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 @Composable
 fun ColumnScope.CreationScreen(
@@ -106,10 +105,12 @@ fun ColumnScope.CreationScreen(
             val shiftX = remember(bmp) { mutableFloatStateOf(state.cropShiftX) }
             val shiftY = remember(bmp) { mutableFloatStateOf(state.cropShiftY) }
             val zoom = remember(bmp) { mutableFloatStateOf(state.cropZoom) }
-            LaunchedEffect(state.cropZoom, state.cropShiftX, state.cropShiftY, state.cropBusy) {
+            val rotation = remember(bmp) { mutableFloatStateOf(state.cropRotation) }
+            LaunchedEffect(state.cropZoom, state.cropShiftX, state.cropShiftY, state.cropRotation, state.cropBusy) {
                 zoom.floatValue = state.cropZoom
                 shiftX.floatValue = state.cropShiftX
                 shiftY.floatValue = state.cropShiftY
+                rotation.floatValue = state.cropRotation
             }
 
             Box(
@@ -135,12 +136,16 @@ fun ColumnScope.CreationScreen(
                                     val prevZoom = zoom.floatValue
                                     val nextZoom = (prevZoom * zoomChange).coerceIn(1f, 3f)
                                     val scaleFactor = if (prevZoom > 0f) nextZoom / prevZoom else 1f
-                                    val (maxX, maxY) = cropShiftBounds(nextZoom, st.cropRatio)
+                                    val (sx, sy) = ImageProcessor.clampShiftForRotation(
+                                        shiftX = shiftX.floatValue * scaleFactor + panChange.x / frameWidthPx,
+                                        shiftY = shiftY.floatValue * scaleFactor + panChange.y / frameWidthPx,
+                                        zoom = nextZoom,
+                                        ratio = st.cropRatio,
+                                        rotationDegrees = rotation.floatValue
+                                    )
                                     zoom.floatValue = nextZoom
-                                    shiftX.floatValue = (shiftX.floatValue * scaleFactor + panChange.x / frameWidthPx)
-                                        .coerceIn(-maxX, maxX)
-                                    shiftY.floatValue = (shiftY.floatValue * scaleFactor + panChange.y / frameWidthPx)
-                                        .coerceIn(-maxY, maxY)
+                                    shiftX.floatValue = sx
+                                    shiftY.floatValue = sy
                                     changed = true
                                     event.changes.forEach { it.consume() }
                                 }
@@ -162,6 +167,7 @@ fun ColumnScope.CreationScreen(
                             val z = zoom.floatValue
                             scaleX = z * max(1f, state.cropRatio)
                             scaleY = z * max(1f, 1f / state.cropRatio)
+                            rotationZ = rotation.floatValue
                             translationX = shiftX.floatValue * size.width
                             translationY = shiftY.floatValue * size.height
                         }
@@ -235,12 +241,6 @@ fun ColumnScope.CreationScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 CropToolButton(
-                    label = "旋转 90°",
-                    enabled = !state.cropBusy,
-                    modifier = Modifier.weight(1f),
-                    onClick = { vm.rotateCrop90() }
-                )
-                CropToolButton(
                     label = "左右翻转",
                     enabled = !state.cropBusy,
                     modifier = Modifier.weight(1f),
@@ -250,26 +250,102 @@ fun ColumnScope.CreationScreen(
                     label = "重置",
                     enabled = !state.cropBusy,
                     accent = true,
-                    modifier = Modifier.weight(0.8f),
+                    modifier = Modifier.weight(1f),
                     onClick = { vm.resetCrop() }
                 )
             }
 
-            CropZoomSlider(
-                zoom = zoom,
-                enabled = !state.cropBusy,
-                onZoomChange = { raw ->
-                    // 以已提交的 VM 状态为基准一次性计算，结果与 BadgeViewModel.resizeCrop 完全一致。
-                    val st = latestState
-                    val clamped = raw.coerceIn(1f, 3f)
-                    val factor = clamped / st.cropZoom
-                    val (dx, dy) = cropShiftBounds(clamped, st.cropRatio)
-                    zoom.floatValue = clamped
-                    shiftX.floatValue = (st.cropShiftX * factor).coerceIn(-dx, dx)
-                    shiftY.floatValue = (st.cropShiftY * factor).coerceIn(-dy, dy)
-                },
-                onZoomCommit = { vm.resizeCrop(it) }
-            )
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("缩放", fontSize = 13.sp, color = BadgeColors.Muted, modifier = Modifier.weight(1f))
+                    Text(
+                        text = String.format(java.util.Locale.US, "%.1f×", zoom.floatValue),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = BadgeColors.TextPrimary
+                    )
+                }
+                CropZoomSlider(
+                    zoom = zoom,
+                    enabled = !state.cropBusy,
+                    onZoomChange = { raw ->
+                        // 以已提交的 VM 状态为基准一次性计算，结果与 BadgeViewModel.resizeCrop 完全一致。
+                        val st = latestState
+                        val clamped = raw.coerceIn(1f, 3f)
+                        val factor = clamped / st.cropZoom
+                        val (sx, sy) = ImageProcessor.clampShiftForRotation(
+                            shiftX = st.cropShiftX * factor,
+                            shiftY = st.cropShiftY * factor,
+                            zoom = clamped,
+                            ratio = st.cropRatio,
+                            rotationDegrees = rotation.floatValue
+                        )
+                        zoom.floatValue = clamped
+                        shiftX.floatValue = sx
+                        shiftY.floatValue = sy
+                    },
+                    onZoomCommit = { vm.resizeCrop(it) }
+                )
+            }
+
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                val rotDeg = rotation.floatValue.roundToInt()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text("旋转", fontSize = 13.sp, color = BadgeColors.Muted, modifier = Modifier.weight(1f))
+                    if (rotDeg != 0) {
+                        Text(
+                            text = "回正",
+                            fontSize = 12.sp,
+                            color = BadgeColors.Pink,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = !state.cropBusy) {
+                                    rotation.floatValue = 0f
+                                    vm.setCropRotation(0f)
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    Text(
+                        text = if (rotDeg > 0) "+${rotDeg}°" else "${rotDeg}°",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (rotDeg != 0) BadgeColors.Pink else BadgeColors.TextPrimary
+                    )
+                }
+                CropRotationSlider(
+                    rotation = rotation,
+                    enabled = !state.cropBusy,
+                    onRotationChange = { raw ->
+                        val st = latestState
+                        val snapped = raw.roundToInt().coerceIn(-180, 180).toFloat()
+                        val (sx, sy) = ImageProcessor.clampShiftForRotation(
+                            shiftX = st.cropShiftX,
+                            shiftY = st.cropShiftY,
+                            zoom = zoom.floatValue,
+                            ratio = st.cropRatio,
+                            rotationDegrees = snapped
+                        )
+                        rotation.floatValue = snapped
+                        shiftX.floatValue = sx
+                        shiftY.floatValue = sy
+                    },
+                    onRotationCommit = { vm.setCropRotation(it) }
+                )
+            }
 
             Text(
                 text = "边框样式",
@@ -385,11 +461,19 @@ fun ColumnScope.CreationScreen(
         }
     } else {
         var paramsExpanded by rememberSaveable { mutableStateOf(false) }
-        var modelPickerOpen by rememberSaveable { mutableStateOf(false) }
+        var modelMenuOpen by remember { mutableStateOf(false) }
         val options = state.aiOptions
-        val activeModel = state.activeModel.ifBlank { state.model }.ifBlank { AiProtocol.DEFAULT_MODEL }
+        val canGenerate = state.configured || state.presetAvailable
+        val usingPreset = state.presetAvailable && (state.usePresetModel || !state.configured)
+        val activeCustomModel = state.activeModel.ifBlank { state.model }
+        val displayModel = when {
+            usingPreset -> "预置生图模型"
+            state.configured -> activeCustomModel.ifBlank { "未选择模型" }
+            else -> "未配置，点击设置"
+        }
 
-        // 模型选择栏：点击切换模型；右侧齿轮直达 AI 服务设置
+        // 模型选择栏：下拉框仅列出「AI 服务设置」中已添加的模型（及随包内置模型），
+        // 添加/获取/勾选模型统一在设置页完成，创作页只负责选用。
         val barShape = RoundedCornerShape(12.dp)
         Row(
             modifier = Modifier
@@ -406,34 +490,118 @@ fun ColumnScope.CreationScreen(
                 fontSize = 13.sp,
                 color = BadgeColors.Muted
             )
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(8.dp))
-                    .clickable(enabled = !state.generating && !state.configuring) {
-                        if (state.configured) modelPickerOpen = true else vm.showAiConfig()
-                    }
-                    .padding(horizontal = 4.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = if (state.configured) activeModel else "未配置，点击设置",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = if (state.configured) BadgeColors.TextPrimary else BadgeColors.Pink,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                if (state.configured) {
+            Box(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(enabled = !state.generating && !state.configuring && (!usingPreset || state.configured)) {
+                            if (state.configured) modelMenuOpen = true else vm.showAiConfig()
+                        }
+                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text(
-                        text = if (state.aiModels.size > 1) "切换（${state.aiModels.size}）" else "切换",
-                        fontSize = 12.sp,
-                        color = BadgeColors.Pink,
+                        text = displayModel,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (canGenerate) BadgeColors.TextPrimary else BadgeColors.Pink,
                         maxLines = 1,
-                        softWrap = false
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (state.configured) {
+                        Text(
+                            text = if (modelMenuOpen) "▴" else "▾",
+                            fontSize = 13.sp,
+                            color = BadgeColors.Pink,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+                if (state.configured) {
+                    DropdownMenu(
+                        expanded = modelMenuOpen,
+                        onDismissRequest = { modelMenuOpen = false },
+                        containerColor = BadgeColors.Panels,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, BadgeColors.PanelBorder)
+                    ) {
+                        if (state.presetAvailable) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = "预置生图模型",
+                                        fontSize = 14.sp,
+                                        fontWeight = if (usingPreset) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (usingPreset) BadgeColors.Pink else BadgeColors.TextMain,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                trailingIcon = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text("内置", fontSize = 11.sp, color = BadgeColors.Muted)
+                                        if (usingPreset) {
+                                            Text("✓", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = BadgeColors.Pink)
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    vm.selectPresetModel()
+                                    modelMenuOpen = false
+                                }
+                            )
+                            if (state.aiModels.isNotEmpty()) {
+                                HorizontalDivider(color = BadgeColors.InsetBorder.copy(alpha = 0.45f))
+                            }
+                        }
+                        state.aiModels.forEach { modelId ->
+                            val active = !usingPreset && modelId == activeCustomModel
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = modelId,
+                                        fontSize = 14.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) BadgeColors.Pink else BadgeColors.TextMain,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                trailingIcon = if (active) {
+                                    {
+                                        Text("✓", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = BadgeColors.Pink)
+                                    }
+                                } else {
+                                    null
+                                },
+                                onClick = {
+                                    vm.selectActiveModel(modelId)
+                                    modelMenuOpen = false
+                                }
+                            )
+                        }
+                        HorizontalDivider(color = BadgeColors.InsetBorder.copy(alpha = 0.45f))
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = "管理模型（去设置）",
+                                    fontSize = 13.sp,
+                                    color = BadgeColors.Pink
+                                )
+                            },
+                            onClick = {
+                                modelMenuOpen = false
+                                vm.showAiConfig()
+                            }
+                        )
+                    }
                 }
             }
             TextButton(
@@ -443,24 +611,6 @@ fun ColumnScope.CreationScreen(
             ) {
                 Text("设置", fontSize = 12.sp, color = BadgeColors.Muted, maxLines = 1, softWrap = false)
             }
-        }
-
-        if (modelPickerOpen && state.configured) {
-            AiModelSelectDialog(
-                models = state.aiModels,
-                activeModel = activeModel,
-                onSelect = {
-                    vm.selectActiveModel(it)
-                    modelPickerOpen = false
-                },
-                onAdd = { vm.addAiModel(it) },
-                onRemove = { vm.removeAiModel(it) },
-                onOpenSettings = {
-                    modelPickerOpen = false
-                    vm.showAiConfig()
-                },
-                onDismiss = { modelPickerOpen = false }
-            )
         }
 
         BadgeTextField(
@@ -522,7 +672,7 @@ fun ColumnScope.CreationScreen(
         PrimaryActionButton(
             label = when {
                 state.generating -> "生成中…"
-                state.configured -> "生成我的吧唧"
+                canGenerate -> "生成我的吧唧"
                 else -> "设置 AI 服务"
             },
             enabled = !state.generating
@@ -709,125 +859,6 @@ private fun AiGenerateParamsCard(
 }
 
 @Composable
-private fun AiModelSelectDialog(
-    models: List<String>,
-    activeModel: String,
-    onSelect: (String) -> Unit,
-    onAdd: (String) -> Unit,
-    onRemove: (String) -> Unit,
-    onOpenSettings: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    var newModel by remember { mutableStateOf("") }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = BadgeColors.Panels,
-        titleContentColor = BadgeColors.TextPrimary,
-        textContentColor = BadgeColors.TextMain,
-        title = {
-            Text("选择生图模型", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    BadgeTextField(
-                        value = newModel,
-                        onValueChange = { newModel = it },
-                        placeholder = "添加模型名称",
-                        modifier = Modifier.weight(1f),
-                        inset = true
-                    )
-                    Button(
-                        onClick = {
-                            val trimmed = newModel.trim()
-                            if (trimmed.isNotEmpty()) {
-                                onAdd(trimmed)
-                                newModel = ""
-                            }
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        border = insetBorder(),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = BadgeColors.InsetSurface,
-                            contentColor = BadgeColors.Pink
-                        ),
-                        modifier = Modifier.height(40.dp)
-                    ) {
-                        Text("添加", fontSize = 13.sp, maxLines = 1, softWrap = false)
-                    }
-                }
-
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 240.dp)
-                ) {
-                    items(models, key = { it }) { modelId ->
-                        val active = modelId == activeModel
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { onSelect(modelId) }
-                                .padding(vertical = 10.dp, horizontal = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = if (active) "●" else "○",
-                                fontSize = 13.sp,
-                                color = if (active) BadgeColors.Pink else BadgeColors.Muted
-                            )
-                            Text(
-                                text = modelId,
-                                fontSize = 14.sp,
-                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (active) BadgeColors.Pink else BadgeColors.TextMain,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (AiProtocol.isLikelyImageModel(modelId)) {
-                                Text("生图", fontSize = 11.sp, color = BadgeColors.Pink)
-                            }
-                            if (models.size > 1) {
-                                TextButton(
-                                    onClick = { onRemove(modelId) },
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                                ) {
-                                    Text("删除", fontSize = 12.sp, color = BadgeColors.Muted)
-                                }
-                            }
-                        }
-                        HorizontalDivider(color = BadgeColors.InsetBorder.copy(alpha = 0.5f))
-                    }
-                }
-
-                TextButton(
-                    onClick = onOpenSettings,
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
-                ) {
-                    Text("去 AI 服务设置 ›", fontSize = 13.sp, color = BadgeColors.Pink)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("关闭", color = BadgeColors.Muted)
-            }
-        }
-    )
-}
-
-@Composable
 private fun ParamOptionChip(
     label: String,
     selected: Boolean,
@@ -901,16 +932,29 @@ private fun FrameStyleSwatch(style: BadgeFrameStyle) {
         BadgeFrameStyle.ROSE -> Color(0xFFE6486E)
         BadgeFrameStyle.GOLD -> Color(0xFFD6A84E)
     }
-    Box(
-        modifier = Modifier
-            .size(14.dp)
-            .clip(CircleShape)
-            .border(
-                width = if (style == BadgeFrameStyle.NONE) 1.dp else 2.5.dp,
-                color = ringColor,
-                shape = CircleShape
-            )
-    )
+    if (style == BadgeFrameStyle.WHITE) {
+        // 浅色卡片底为纯白，白边色块加柔灰内底与细外边，避免圆环隐身。
+        Box(
+            modifier = Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFECE4EA))
+                .border(0.75.dp, BadgeColors.Muted.copy(alpha = 0.45f), CircleShape)
+                .padding(1.dp)
+                .border(2.5.dp, Color.White, CircleShape)
+        )
+    } else {
+        Box(
+            modifier = Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .border(
+                    width = if (style == BadgeFrameStyle.NONE) 1.dp else 2.5.dp,
+                    color = ringColor,
+                    shape = CircleShape
+                )
+        )
+    }
 }
 
 @Composable
@@ -920,23 +964,27 @@ private fun CropZoomSlider(
     onZoomChange: (Float) -> Unit,
     onZoomCommit: (Float) -> Unit
 ) {
-    Slider(
+    BadgeSlider(
         value = zoom.floatValue,
         onValueChange = onZoomChange,
         onValueChangeFinished = { onZoomCommit(zoom.floatValue) },
         valueRange = 1f..3f,
-        enabled = enabled,
-        colors = SliderDefaults.colors(
-            thumbColor = BadgeColors.Pink,
-            activeTrackColor = BadgeColors.Pink,
-            inactiveTrackColor = BadgeColors.SliderInactiveTrack
-        ),
-        modifier = Modifier.fillMaxWidth()
+        enabled = enabled
     )
 }
 
-private fun cropShiftBounds(zoom: Float, ratio: Float): Pair<Float, Float> {
-    val dx = (zoom * max(1f, ratio) - 1f) / 2f
-    val dy = (zoom * max(1f, 1f / ratio) - 1f) / 2f
-    return dx to dy
+@Composable
+private fun CropRotationSlider(
+    rotation: MutableFloatState,
+    enabled: Boolean,
+    onRotationChange: (Float) -> Unit,
+    onRotationCommit: (Float) -> Unit
+) {
+    BadgeSlider(
+        value = rotation.floatValue,
+        onValueChange = onRotationChange,
+        onValueChangeFinished = { onRotationCommit(rotation.floatValue) },
+        valueRange = -180f..180f,
+        enabled = enabled
+    )
 }

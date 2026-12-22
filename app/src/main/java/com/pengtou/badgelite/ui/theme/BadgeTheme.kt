@@ -3,6 +3,7 @@ package com.pengtou.badgelite.ui.theme
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -16,8 +17,8 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,9 +26,10 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.darkColorScheme
@@ -44,13 +46,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -333,25 +342,130 @@ fun PrimaryActionButton(
 }
 
 @Composable
-fun BackLinkButton(
-    label: String = "‹ 返回",
+fun BackIconButton(
     enabled: Boolean = true,
     onClick: () -> Unit
 ) {
-    TextButton(
-        onClick = onClick,
-        enabled = enabled,
-        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-        modifier = Modifier.heightIn(min = 36.dp)
+    val color = BadgeColors.TextPrimary.copy(alpha = if (enabled) 1f else 0.35f)
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = "返回" },
+        contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = label,
-            color = BadgeColors.Pink.copy(alpha = if (enabled) 1f else 0.4f),
-            fontSize = 16.sp,
-            maxLines = 1,
-            softWrap = false
-        )
+        Canvas(modifier = Modifier.size(22.dp)) {
+            val path = Path().apply {
+                moveTo(size.width * 0.62f, size.height * 0.23f)
+                lineTo(size.width * 0.34f, size.height * 0.50f)
+                lineTo(size.width * 0.62f, size.height * 0.77f)
+            }
+            drawPath(
+                path = path,
+                color = color,
+                style = Stroke(
+                    width = 2.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                )
+            )
+        }
     }
+}
+
+@Composable
+fun SearchIconButton(
+    active: Boolean = false,
+    onClick: () -> Unit
+) {
+    val color = if (active) BadgeColors.Pink else BadgeColors.TextTitle
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = if (active) "关闭搜索" else "搜索作品" },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.size(20.dp)) {
+            val stroke = Stroke(
+                width = 2.dp.toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+            val radius = size.minDimension * 0.31f
+            val center = Offset(size.width * 0.44f, size.height * 0.44f)
+            drawCircle(color = color, radius = radius, center = center, style = stroke)
+            drawLine(
+                color = color,
+                start = Offset(center.x + radius * 0.72f, center.y + radius * 0.72f),
+                end = Offset(size.width * 0.86f, size.height * 0.86f),
+                strokeWidth = 2.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun BadgeSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    onValueChangeFinished: (() -> Unit)? = null
+) {
+    val activeTrack = BadgeColors.Pink.copy(alpha = if (enabled) 1f else 0.4f)
+    val inactiveTrack = BadgeColors.SliderInactiveTrack.copy(alpha = if (enabled) 1f else 0.5f)
+    val thumbColor = BadgeColors.Pink.copy(alpha = if (enabled) 1f else 0.45f)
+    Slider(
+        value = value,
+        onValueChange = onValueChange,
+        onValueChangeFinished = onValueChangeFinished,
+        enabled = enabled,
+        valueRange = valueRange,
+        steps = steps,
+        modifier = modifier.fillMaxWidth(),
+        thumb = {
+            Box(
+                modifier = Modifier
+                    .size(20.dp)
+                    .shadow(
+                        elevation = if (enabled) 3.dp else 0.dp,
+                        shape = CircleShape,
+                        ambientColor = BadgeColors.RingShadow,
+                        spotColor = BadgeColors.RingShadow
+                    )
+                    .clip(CircleShape)
+                    .background(Color.White)
+                    .border(2.dp, thumbColor, CircleShape)
+            )
+        },
+        track = { sliderState ->
+            val fraction = sliderState.coercedValueAsFraction.coerceIn(0f, 1f)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(inactiveTrack)
+            ) {
+                if (fraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fraction)
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(activeTrack)
+                    )
+                }
+            }
+        }
+    )
 }
 
 @Composable
@@ -443,7 +557,8 @@ fun SegmentedControl(
     labels: List<String>,
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
-    inset: Boolean = false
+    inset: Boolean = false,
+    itemHeight: androidx.compose.ui.unit.Dp = 48.dp
 ) {
     val shape = RoundedCornerShape(13.dp)
     val isDark = BadgeColors.IsDark
@@ -466,7 +581,7 @@ fun SegmentedControl(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(48.dp)
+                    .height(itemHeight)
                     .then(
                         if (active && !isDark) {
                             Modifier.shadow(
