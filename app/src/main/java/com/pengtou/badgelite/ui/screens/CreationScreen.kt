@@ -3,6 +3,7 @@ package com.pengtou.badgelite.ui.screens
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -34,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -88,7 +90,7 @@ fun ColumnScope.CreationScreen(
                     .fillMaxWidth(0.78f)
                     .aspectRatio(1f)
                     .clip(CircleShape)
-                    .background(BadgeColors.Card)
+                    .background(BadgeColors.SecondarySurface)
                     .onSizeChanged { frameWidthPx = it.width.toFloat() }
                     .pointerInput(bmp) {
                         detectDragGestures(
@@ -179,6 +181,7 @@ fun ColumnScope.CreationScreen(
             Image(
                 painter = painterResource(R.drawable.ic_plus),
                 contentDescription = null,
+                colorFilter = ColorFilter.tint(BadgeColors.Muted),
                 modifier = Modifier.padding(top = 70.dp).size(70.dp)
             )
             Text("裁成适合吧唧的圆形图片", color = BadgeColors.Muted, modifier = Modifier.padding(bottom = 24.dp))
@@ -203,12 +206,18 @@ fun ColumnScope.CreationScreen(
         ) {
             AiProtocol.STYLES.forEachIndexed { idx, label ->
                 val active = state.styleIndex == idx
+                val chipShape = RoundedCornerShape(12.dp)
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(chipShape)
                         .background(if (active) BadgeColors.StyleActive else BadgeColors.Panels)
+                        .border(
+                            width = 1.dp,
+                            color = if (active) BadgeColors.StyleActiveBorder else BadgeColors.PanelBorder,
+                            shape = chipShape
+                        )
                         .selectable(
                             selected = active,
                             enabled = !state.generating,
@@ -272,7 +281,11 @@ private fun CropZoomSlider(
         onValueChangeFinished = { onZoomCommit(zoom.floatValue) },
         valueRange = 1f..3f,
         enabled = enabled,
-        colors = SliderDefaults.colors(thumbColor = BadgeColors.Pink, activeTrackColor = BadgeColors.Pink),
+        colors = SliderDefaults.colors(
+            thumbColor = BadgeColors.Pink,
+            activeTrackColor = BadgeColors.Pink,
+            inactiveTrackColor = BadgeColors.SliderInactiveTrack
+        ),
         modifier = Modifier.fillMaxWidth()
     )
 }

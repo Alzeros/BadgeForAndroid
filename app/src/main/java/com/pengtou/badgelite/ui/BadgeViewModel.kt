@@ -11,6 +11,7 @@ import com.pengtou.badgelite.data.ai.GenerateResult
 import com.pengtou.badgelite.data.ble.BadgeBleListener
 import com.pengtou.badgelite.data.ble.BadgeBleManager
 import com.pengtou.badgelite.data.cast.WifiCastServer
+import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.data.update.DownloadResult
 import com.pengtou.badgelite.data.update.UpdateCheckResult
@@ -85,6 +86,9 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     private var favoritesFromDisk: List<Int> = emptyList()
     private var favoritePending: Int = 0
     private var favoriteOpSeq: Long = 0L
+    private var themeFromDisk: AppThemeMode = AppThemeMode.SYSTEM
+    private var themePending: Int = 0
+    private var themeOpSeq: Long = 0L
     private var networkOpOwner: Long = 0L
     private var networkOpSeq: Long = 0L
 
@@ -172,13 +176,15 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             }
             worksRepo.stateFlow.collect { persisted ->
                 favoritesFromDisk = persisted.favorites
+                themeFromDisk = persisted.themeMode
                 _ui.update {
                     it.copy(
                         current = persisted.chosen,
                         favorites = if (favoritePending > 0) it.favorites else persisted.favorites,
                         photos = persisted.photos,
                         workNames = persisted.workNames,
-                        intervalSeconds = persisted.intervalSeconds
+                        intervalSeconds = persisted.intervalSeconds,
+                        themeMode = if (themePending > 0) it.themeMode else persisted.themeMode
                     )
                 }
             }
@@ -189,6 +195,30 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun note(message: String) {
         _toasts.trySend(message)
+    }
+
+    fun setThemeMode(mode: AppThemeMode) {
+        if (_ui.value.themeMode == mode) return
+        val opSeq = ++themeOpSeq
+        themePending++
+        _ui.update { it.copy(themeMode = mode) }
+        viewModelScope.launch {
+            try {
+                worksRepo.setThemeMode(mode)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (themeOpSeq == opSeq) {
+                    _ui.update { it.copy(themeMode = themeFromDisk) }
+                    note("主题保存失败，请重试")
+                }
+            } finally {
+                themePending = (themePending - 1).coerceAtLeast(0)
+                if (themePending == 0 && themeOpSeq == opSeq) {
+                    _ui.update { it.copy(themeMode = themeFromDisk) }
+                }
+            }
+        }
     }
 
     fun dismissDialog() {
@@ -245,12 +275,12 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun filteredGalleryIds(): List<Int> {
         val st = _ui.value
-        val themeCount = LocalWorksLogic.THEME_TITLES.size
         val base = if (st.filter == 0) LocalWorksLogic.THEME_TITLES.indices.toList() else st.favorites
         val q = st.query.trim()
         if (q.isEmpty()) return base
         return base.filter { id ->
-            (LocalWorksLogic.workTitle(id, st.workNames) + if (id < themeCount) "五条悟" else "").contains(q)
+            val extraTag = if (id in 0 until LocalWorksLogic.LEGACY_THEME_COUNT) "五条悟" else ""
+            (LocalWorksLogic.workTitle(id, st.workNames) + extraTag).contains(q, ignoreCase = true)
         }
     }
 
@@ -1089,6 +1119,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 worksRepo.setChosen(id)
+                _ui.update { it.copy(current = id) }
                 if (_ui.value.detail == id) goTab(0)
             } catch (ce: CancellationException) {
                 throw ce

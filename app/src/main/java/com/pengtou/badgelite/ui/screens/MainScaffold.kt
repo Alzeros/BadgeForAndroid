@@ -146,7 +146,7 @@ fun MainScaffold(
                         else -> {
                             Text(
                                 text = TAB_LABELS[state.tab],
-                                color = Color.White,
+                                color = BadgeColors.TextPrimary,
                                 fontSize = 27.sp,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.align(Alignment.Start)
@@ -182,7 +182,7 @@ fun MainScaffold(
         AlertDialog(
             onDismissRequest = { vm.dismissDialog() },
             containerColor = BadgeColors.Panels,
-            titleContentColor = Color.White,
+            titleContentColor = BadgeColors.TextPrimary,
             textContentColor = BadgeColors.Muted,
             title = { Text(dlg.title) },
             text = {
@@ -216,7 +216,7 @@ fun MainScaffold(
         AlertDialog(
             onDismissRequest = { vm.dismissUpdateDialog() },
             containerColor = BadgeColors.Panels,
-            titleContentColor = Color.White,
+            titleContentColor = BadgeColors.TextPrimary,
             textContentColor = BadgeColors.Muted,
             title = { Text("发现新版本 v${release.version}") },
             text = {
@@ -305,7 +305,12 @@ private fun BatchSendBar(
             onClick = { vm.planBatch() },
             enabled = enabled,
             shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.PrimaryBtn),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = BadgeColors.PrimaryBtn,
+                contentColor = Color.White,
+                disabledContainerColor = BadgeColors.PrimaryBtn.copy(alpha = 0.45f),
+                disabledContentColor = Color.White.copy(alpha = 0.6f)
+            ),
             modifier = Modifier.fillMaxWidth().height(48.dp)
         ) {
             Text(
@@ -321,37 +326,47 @@ private fun BadgeBottomBar(
     selectedTab: Int,
     vm: BadgeViewModel
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(BadgeColors.BarBg)
             .navigationBarsPadding()
     ) {
-        TAB_LABELS.forEachIndexed { idx, label ->
-            val active = selectedTab == idx
-            val tint = if (active) BadgeColors.Pink else BadgeColors.Muted
-            Column(
+        if (BadgeColors.BarBorder != Color.Transparent) {
+            Box(
                 modifier = Modifier
-                    .weight(1f)
-                    .clickable { vm.goTab(idx) }
-                    .padding(top = 9.dp, bottom = 10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Image(
-                    painter = painterResource(TAB_ICONS[idx]),
-                    contentDescription = null,
-                    colorFilter = ColorFilter.tint(tint),
-                    modifier = Modifier.size(30.dp)
-                )
-                Text(text = label, fontSize = 13.sp, color = tint)
-                Box(
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(BadgeColors.BarBorder)
+            )
+        }
+        Row(modifier = Modifier.fillMaxWidth()) {
+            TAB_LABELS.forEachIndexed { idx, label ->
+                val active = selectedTab == idx
+                val tint = if (active) BadgeColors.Pink else BadgeColors.Muted
+                Column(
                     modifier = Modifier
-                        .width(17.dp)
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(if (active) BadgeColors.Pink else Color.Transparent)
-                )
+                        .weight(1f)
+                        .clickable { vm.goTab(idx) }
+                        .padding(top = 9.dp, bottom = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Image(
+                        painter = painterResource(TAB_ICONS[idx]),
+                        contentDescription = null,
+                        colorFilter = ColorFilter.tint(tint),
+                        modifier = Modifier.size(30.dp)
+                    )
+                    Text(text = label, fontSize = 13.sp, color = tint)
+                    Box(
+                        modifier = Modifier
+                            .width(17.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(if (active) BadgeColors.Pink else Color.Transparent)
+                    )
+                }
             }
         }
     }

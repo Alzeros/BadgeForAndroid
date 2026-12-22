@@ -38,22 +38,27 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SettingRow
 import com.pengtou.badgelite.ui.theme.WorkCircleImage
+import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 
 @Composable
 fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
+    val themeCount = LocalWorksLogic.THEME_TITLES.size
     val subtitle = when {
         state.connected -> {
             val bat = state.status?.battery ?: -1
             "已连接  ·  " + if (bat >= 0) "$bat%" else "读取电量中"
         }
         state.bound.isNotEmpty() -> "离线 · ${state.bleInfo}"
-        else -> "五条悟  ·  赤与无下限"
+        state.current in 0 until LocalWorksLogic.LEGACY_THEME_COUNT -> "精选主题  ·  五条悟"
+        state.current in LocalWorksLogic.LEGACY_THEME_COUNT until themeCount -> "精选主题  ·  创意图库"
+        else -> "我的收藏  ·  自定义作品"
     }
     Text(
         text = subtitle,
@@ -62,12 +67,13 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
         modifier = Modifier.padding(top = 12.dp)
     )
 
-    val ringBrush = remember {
+    val ringColors = BadgeColors.RingGradient
+    val ringBrush = remember(ringColors) {
         Brush.linearGradient(
-            0.0f to Color(0xFFEBDDE4),
-            0.43f to Color(0xFF342536),
-            0.84f to Color(0xFFA45769),
-            1.0f to Color(0xFFD8C6D5)
+            0.0f to ringColors[0],
+            0.43f to ringColors[1],
+            0.84f to ringColors[2],
+            1.0f to ringColors[3]
         )
     }
     var dragAccum by remember { mutableFloatStateOf(0f) }
@@ -80,7 +86,12 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
             .fillMaxWidth(0.91f)
             .widthIn(max = 338.dp)
             .aspectRatio(1f)
-            .shadow(elevation = 16.dp, shape = CircleShape, ambientColor = Color(0x4FAB2C46), spotColor = Color(0x4FAB2C46))
+            .shadow(
+                elevation = 16.dp,
+                shape = CircleShape,
+                ambientColor = BadgeColors.RingShadow,
+                spotColor = BadgeColors.RingShadow
+            )
             .clip(CircleShape)
             .background(ringBrush)
             .pointerInput(state.connected, swipeThreshold) {
@@ -112,10 +123,10 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
                     )
                 } else {
                     Box(
-                        modifier = innerModifier.background(BadgeColors.Card).clickable { vm.openDevice() },
+                        modifier = innerModifier.background(BadgeColors.SecondarySurface).clickable { vm.openDevice() },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(text = "打开设备图库同步预览", color = Color.White, fontSize = 15.sp)
+                        Text(text = "打开设备图库同步预览", color = BadgeColors.TextPrimary, fontSize = 15.sp)
                     }
                 }
             }
@@ -140,10 +151,10 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
     val mainTitle = when {
         state.connected -> vm.titleForSlot(state.status?.slot ?: 0)
         state.bound.isNotEmpty() && state.lastImage != null -> state.lastName
-        else -> vm.workName(state.current)
+        else -> LocalWorksLogic.workTitle(state.current, state.workNames)
     }
     Text(text = modeLabel, color = BadgeColors.Muted, fontSize = 13.sp)
-    Text(text = mainTitle, color = Color.White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+    Text(text = mainTitle, color = BadgeColors.TextPrimary, fontSize = 23.sp, fontWeight = FontWeight.Bold)
 
     if (state.connected) {
         val canStep = !state.operation && !state.sending && vm.deviceItems().size > 1
@@ -154,22 +165,39 @@ fun ColumnScope.HomeScreen(state: BadgeUiState, vm: BadgeViewModel) {
             Button(
                 onClick = { vm.stepPicture(-1) },
                 enabled = canStep,
+                border = secondaryButtonBorder(),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BadgeColors.SecondarySurface,
+                    contentColor = BadgeColors.TextMain,
+                    disabledContainerColor = BadgeColors.SecondarySurface.copy(alpha = 0.55f),
+                    disabledContentColor = BadgeColors.Muted.copy(alpha = 0.6f)
+                ),
                 modifier = Modifier.weight(1f)
             ) { Text("上一张", maxLines = 1, softWrap = false) }
             Button(
                 onClick = { vm.toggleHomeCarousel() },
                 enabled = canStep,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.PrimaryBtn),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BadgeColors.PrimaryBtn,
+                    contentColor = Color.White,
+                    disabledContainerColor = BadgeColors.PrimaryBtn.copy(alpha = 0.45f),
+                    disabledContentColor = Color.White.copy(alpha = 0.6f)
+                ),
                 modifier = Modifier.weight(1f)
             ) { Text(if ((state.status?.carousel ?: 0) > 0) "暂停" else "轮播", maxLines = 1, softWrap = false) }
             Button(
                 onClick = { vm.stepPicture(1) },
                 enabled = canStep,
+                border = secondaryButtonBorder(),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BadgeColors.SecondarySurface,
+                    contentColor = BadgeColors.TextMain,
+                    disabledContainerColor = BadgeColors.SecondarySurface.copy(alpha = 0.55f),
+                    disabledContentColor = BadgeColors.Muted.copy(alpha = 0.6f)
+                ),
                 modifier = Modifier.weight(1f)
             ) { Text("下一张", maxLines = 1, softWrap = false) }
         }

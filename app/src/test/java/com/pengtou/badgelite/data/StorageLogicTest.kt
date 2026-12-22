@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.pengtou.badgelite.data.image.ImageProcessor
+import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.data.storage.GalleryCache
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.data.storage.LocalWorksRepository
@@ -383,6 +384,41 @@ class StorageLogicTest {
             prefs[intPreferencesKey("badgeIntervalSeconds")] = 10000
         }
         assertEquals(3600, repo.stateFlow.first().intervalSeconds)
+    }
+
+    @Test
+    fun appThemeModeParsesAndPersistsAcrossModes() = runTest {
+        assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromStorage(null))
+        assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromStorage(""))
+        assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromStorage("unknown"))
+        assertEquals(AppThemeMode.SYSTEM, AppThemeMode.fromStorage("system"))
+        assertEquals(AppThemeMode.LIGHT, AppThemeMode.fromStorage("light"))
+        assertEquals(AppThemeMode.DARK, AppThemeMode.fromStorage("dark"))
+
+        val prefsDir = tmp.newFolder("prefs_theme")
+        val filesDir = tmp.newFolder("files_theme")
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(prefsDir, "badge_prefs_theme.preferences_pb") }
+        )
+        val repo = LocalWorksRepository(dataStore, filesDir)
+
+        assertEquals(AppThemeMode.SYSTEM, repo.stateFlow.first().themeMode)
+
+        repo.setThemeMode(AppThemeMode.LIGHT)
+        assertEquals(AppThemeMode.LIGHT, repo.stateFlow.first().themeMode)
+
+        repo.setThemeMode(AppThemeMode.DARK)
+        assertEquals(AppThemeMode.DARK, repo.stateFlow.first().themeMode)
+
+        repo.setThemeMode(AppThemeMode.SYSTEM)
+        assertEquals(AppThemeMode.SYSTEM, repo.stateFlow.first().themeMode)
+
+        // 异常落盘值自动回退到跟随系统
+        dataStore.edit { prefs ->
+            prefs[stringPreferencesKey("themeMode")] = "corrupted"
+        }
+        assertEquals(AppThemeMode.SYSTEM, repo.stateFlow.first().themeMode)
     }
 
     @Test

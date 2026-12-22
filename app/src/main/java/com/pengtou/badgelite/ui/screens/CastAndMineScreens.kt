@@ -1,24 +1,39 @@
 package com.pengtou.badgelite.ui.screens
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pengtou.badgelite.BuildConfig
 import com.pengtou.badgelite.R
+import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
@@ -26,6 +41,7 @@ import com.pengtou.badgelite.ui.theme.BackLinkButton
 import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.BadgeTextField
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
+import com.pengtou.badgelite.ui.theme.SegmentedControl
 import com.pengtou.badgelite.ui.theme.SettingRow
 import com.pengtou.badgelite.ui.theme.WorkCircleImage
 
@@ -34,7 +50,7 @@ fun ColumnScope.CastPanelScreen(state: BadgeUiState, vm: BadgeViewModel) {
     Box(modifier = Modifier.fillMaxWidth()) {
         BackLinkButton { vm.closeCast() }
     }
-    Text("万人同频", fontSize = 25.sp, color = Color.White)
+    Text("万人同频", fontSize = 25.sp, color = BadgeColors.TextPrimary)
     if (state.castImageId >= 0) {
         WorkCircleImage(id = state.castImageId, photos = state.photos, modifier = Modifier.fillMaxWidth(0.72f))
     }
@@ -42,7 +58,7 @@ fun ColumnScope.CastPanelScreen(state: BadgeUiState, vm: BadgeViewModel) {
         Text(
             text = if (state.castPreparing) "正在准备同频图片…" else "正在同频…",
             fontSize = 16.sp,
-            color = Color.White
+            color = BadgeColors.TextPrimary
         )
         if (state.castCount > 0) {
             Text("已送达 ${state.castCount} 台", fontSize = 16.sp, color = BadgeColors.Pink)
@@ -52,7 +68,7 @@ fun ColumnScope.CastPanelScreen(state: BadgeUiState, vm: BadgeViewModel) {
         }
         PrimaryActionButton("停止同频") { vm.stopCast(showResult = true) }
     } else if (state.castDone) {
-        Text("同频已结束，已送达 ${state.castCount} 台", fontSize = 16.sp, color = Color.White)
+        Text("同频已结束，已送达 ${state.castCount} 台", fontSize = 16.sp, color = BadgeColors.TextPrimary)
         PrimaryActionButton("完成") { vm.closeCast() }
     }
 }
@@ -62,7 +78,7 @@ fun ColumnScope.AiSettingsScreen(state: BadgeUiState, vm: BadgeViewModel) {
     Box(modifier = Modifier.fillMaxWidth()) {
         BackLinkButton(enabled = !state.configuring) { vm.closeAiConfig() }
     }
-    Text("AI 服务设置", fontSize = 26.sp, color = Color.White, modifier = Modifier.align(Alignment.Start))
+    Text("AI 服务设置", fontSize = 26.sp, color = BadgeColors.TextPrimary, modifier = Modifier.align(Alignment.Start))
     Text("服务地址", color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
     BadgeTextField(
         value = state.address,
@@ -104,9 +120,10 @@ fun ColumnScope.TapPlaceholderScreen() {
     Image(
         painter = painterResource(R.drawable.ic_tap),
         contentDescription = null,
+        colorFilter = ColorFilter.tint(BadgeColors.Muted),
         modifier = Modifier.padding(top = 70.dp).size(100.dp)
     )
-    Text("碰一碰，换吧唧", color = Color.White, fontSize = 23.sp)
+    Text("碰一碰，换吧唧", color = BadgeColors.TextPrimary, fontSize = 23.sp)
     Text(
         text = "双方确认后才会交换图片。\n添加好友需要另行同意。",
         textAlign = TextAlign.Center,
@@ -118,6 +135,8 @@ fun ColumnScope.TapPlaceholderScreen() {
 
 @Composable
 fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
+    var themePickerOpen by rememberSaveable { mutableStateOf(false) }
+
     SettingRow("我的设备", if (state.connected) "已连接" else "未连接") { vm.openDevice() }
     SettingRow(
         "AI 服务设置",
@@ -128,6 +147,46 @@ fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
         },
         enabled = !state.configuring && !state.generating
     ) { vm.showAiConfig() }
+
+    val themeRowShape = RoundedCornerShape(14.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(60.dp)
+            .clip(themeRowShape)
+            .background(BadgeColors.Panels)
+            .border(1.dp, BadgeColors.PanelBorder, themeRowShape)
+            .clickable { themePickerOpen = !themePickerOpen }
+            .padding(horizontal = 17.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = "外观主题",
+            fontSize = 16.sp,
+            color = BadgeColors.TextMain,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "${state.themeMode.label}  ${if (themePickerOpen) "−" else "›"}",
+            fontSize = 14.sp,
+            color = BadgeColors.Muted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+    if (themePickerOpen) {
+        val modes = AppThemeMode.entries
+        SegmentedControl(
+            labels = modes.map { it.label },
+            selectedIndex = modes.indexOf(state.themeMode).coerceAtLeast(0),
+            onSelect = { idx -> vm.setThemeMode(modes[idx]) }
+        )
+    }
+
     SettingRow("家长守护", "未接入") { vm.note("内容审核与使用时段尚未接入") }
     SettingRow("隐私设置", "本机存储") { vm.note("照片只在本机裁剪，不上传至网络") }
     val updateValue = when {

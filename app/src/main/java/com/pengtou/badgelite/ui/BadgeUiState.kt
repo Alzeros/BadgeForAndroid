@@ -1,6 +1,7 @@
 package com.pengtou.badgelite.ui
 
 import android.graphics.Bitmap
+import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.protocol.BadgeDevice
 import com.pengtou.badgelite.protocol.BadgeStatus
@@ -23,6 +24,7 @@ data class BadgeUiState(
     val photos: List<String> = emptyList(),
     val workNames: List<String> = emptyList(),
     val intervalSeconds: Int = 6,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
 
     // 导航与一级/二级页标志
     val tab: Int = 0,

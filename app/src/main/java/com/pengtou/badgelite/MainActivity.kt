@@ -16,10 +16,15 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.pengtou.badgelite.data.storage.AppThemeMode
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.screens.MainScaffold
 import com.pengtou.badgelite.ui.theme.BadgeTheme
@@ -62,8 +67,8 @@ class MainActivity : ComponentActivity() {
             ?.let { name -> PendingBleRequest.entries.firstOrNull { it.name == name } }
             ?: PendingBleRequest.SCAN
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+            statusBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.auto(Color.TRANSPARENT, Color.TRANSPARENT)
         )
 
         lifecycleScope.launch {
@@ -81,7 +86,26 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            BadgeTheme {
+            val state by viewModel.ui.collectAsStateWithLifecycle()
+            val systemDark = isSystemInDarkTheme()
+            val darkTheme = when (state.themeMode) {
+                AppThemeMode.SYSTEM -> systemDark
+                AppThemeMode.LIGHT -> false
+                AppThemeMode.DARK -> true
+            }
+            DisposableEffect(darkTheme) {
+                val barStyle = if (darkTheme) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, LIGHT_MODE_DARK_SCRIM)
+                }
+                enableEdgeToEdge(
+                    statusBarStyle = barStyle,
+                    navigationBarStyle = barStyle
+                )
+                onDispose {}
+            }
+            BadgeTheme(darkTheme = darkTheme) {
                 MainScaffold(
                     vm = viewModel,
                     onRequestBleScan = { requestBlePermissionsAndScan() },
@@ -186,5 +210,6 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val STATE_PENDING_BLE = "pending_ble_request"
+        private val LIGHT_MODE_DARK_SCRIM = Color.argb(0x80, 0x1b, 0x1b, 0x1b)
     }
 }

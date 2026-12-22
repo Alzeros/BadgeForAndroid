@@ -34,13 +34,25 @@ import java.util.concurrent.atomic.AtomicLong
 
 private val Context.badgePrefs: DataStore<Preferences> by preferencesDataStore(name = "badge_prefs")
 
+enum class AppThemeMode(val storageKey: String, val label: String) {
+    SYSTEM("system", "跟随系统"),
+    LIGHT("light", "浅色"),
+    DARK("dark", "深色");
+
+    companion object {
+        fun fromStorage(raw: String?): AppThemeMode =
+            entries.firstOrNull { it.storageKey == raw } ?: SYSTEM
+    }
+}
+
 data class PersistedAppState(
     val chosen: Int = 0,
     val favorites: List<Int> = emptyList(),
     val photos: List<String> = emptyList(),
     val workNames: List<String> = emptyList(),
     val intervalSeconds: Int = 6,
-    val trustedDevice: BondRef? = null
+    val trustedDevice: BondRef? = null,
+    val themeMode: AppThemeMode = AppThemeMode.SYSTEM
 )
 
 object LocalWorksLogic {
@@ -147,7 +159,8 @@ class LocalWorksRepository internal constructor(
                 workNames = parseStringList(prefs[KEY_WORK_NAMES]),
                 intervalSeconds = (prefs[KEY_INTERVAL] ?: DEFAULT_INTERVAL_SECONDS)
                     .coerceIn(1, MAX_INTERVAL_SECONDS),
-                trustedDevice = parseBondRef(prefs[KEY_TRUSTED_DEVICE])
+                trustedDevice = parseBondRef(prefs[KEY_TRUSTED_DEVICE]),
+                themeMode = AppThemeMode.fromStorage(prefs[KEY_THEME_MODE])
             )
         }
 
@@ -219,6 +232,12 @@ class LocalWorksRepository internal constructor(
         val clamped = seconds.coerceIn(1, MAX_INTERVAL_SECONDS)
         dataStore.edit { prefs ->
             prefs[KEY_INTERVAL] = clamped
+        }
+    }
+
+    suspend fun setThemeMode(mode: AppThemeMode) {
+        dataStore.edit { prefs ->
+            prefs[KEY_THEME_MODE] = mode.storageKey
         }
     }
 
@@ -380,5 +399,6 @@ class LocalWorksRepository internal constructor(
         private val KEY_INTERVAL = intPreferencesKey("badgeIntervalSeconds")
         private val KEY_TRUSTED_DEVICE = stringPreferencesKey("badgeTrustedDeviceV1")
         private val KEY_THEME_COUNT = intPreferencesKey("themeCount")
+        private val KEY_THEME_MODE = stringPreferencesKey("themeMode")
     }
 }

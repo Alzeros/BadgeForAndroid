@@ -46,6 +46,7 @@ import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SegmentedControl
 import com.pengtou.badgelite.ui.theme.SettingRow
 import com.pengtou.badgelite.ui.theme.WorkCircleImage
+import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 import com.pengtou.badgelite.ui.transferInfoText
 
 @Composable
@@ -55,7 +56,7 @@ fun ColumnScope.GallerySendingScreen(state: BadgeUiState, vm: BadgeViewModel) {
     WorkCircleImage(id = activeId, photos = state.photos, modifier = Modifier.fillMaxWidth(0.6f))
     Text(
         text = "第 ${state.batchIndex + 1} / ${state.selected.size} 张 · ${state.sentPercent}%",
-        color = Color.White,
+        color = BadgeColors.TextPrimary,
         fontSize = 16.sp
     )
     val total = (state.selected.size * 100f).coerceAtLeast(1f)
@@ -63,7 +64,7 @@ fun ColumnScope.GallerySendingScreen(state: BadgeUiState, vm: BadgeViewModel) {
     LinearProgressIndicator(
         progress = { progress },
         color = BadgeColors.Pink,
-        trackColor = BadgeColors.Panels,
+        trackColor = BadgeColors.SliderInactiveTrack,
         modifier = Modifier.fillMaxWidth()
     )
     Text(
@@ -73,7 +74,8 @@ fun ColumnScope.GallerySendingScreen(state: BadgeUiState, vm: BadgeViewModel) {
     )
     Button(
         onClick = { vm.cancelUpload() },
-        colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels, contentColor = BadgeColors.Pink)
+        border = secondaryButtonBorder(),
+        colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.SecondarySurface, contentColor = BadgeColors.Pink)
     ) { Text("停止批量发送") }
 }
 
@@ -95,7 +97,7 @@ fun GalleryGridScreen(
         ) {
             Text(
                 text = title,
-                color = Color.White,
+                color = BadgeColors.TextPrimary,
                 fontSize = 27.sp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.fillMaxWidth()
@@ -139,7 +141,7 @@ fun GalleryGridScreen(
                         photos = state.photos,
                         selecting = state.selecting,
                         selectedIndex = if (state.selecting) state.selected.indexOf(id) else -1,
-                        name = vm.workName(id)
+                        name = LocalWorksLogic.workTitle(id, state.workNames)
                     )
                 }
             }
@@ -171,7 +173,7 @@ private fun GalleryCard(
                         .align(Alignment.TopEnd)
                         .size(30.dp)
                         .clip(CircleShape)
-                        .background(if (selectedIndex >= 0) BadgeColors.PrimaryBtn else BadgeColors.Panels)
+                        .background(if (selectedIndex >= 0) BadgeColors.PrimaryBtn else BadgeColors.SecondarySurface)
                         .border(1.dp, BadgeColors.Pink, CircleShape),
                     contentAlignment = Alignment.Center
                 ) {
@@ -201,7 +203,7 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
         Text(
             text = "重命名作品",
             fontSize = 24.sp,
-            color = Color.White,
+            color = BadgeColors.TextPrimary,
             modifier = Modifier.align(Alignment.Start)
         )
         BadgeTextField(
@@ -227,9 +229,9 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
-            text = vm.workName(id),
+            text = LocalWorksLogic.workTitle(id, state.workNames),
             fontSize = 22.sp,
-            color = Color.White,
+            color = BadgeColors.TextPrimary,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
@@ -244,7 +246,7 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
         LinearProgressIndicator(
             progress = { (state.sentPercent / 100f).coerceIn(0f, 1f) },
             color = BadgeColors.Pink,
-            trackColor = BadgeColors.Panels,
+            trackColor = BadgeColors.SliderInactiveTrack,
             modifier = Modifier.fillMaxWidth()
         )
         Text(
@@ -254,7 +256,8 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
         Button(
             onClick = { vm.cancelUpload() },
             enabled = state.sentPercent < 100,
-            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels, contentColor = BadgeColors.Pink)
+            border = secondaryButtonBorder(),
+            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.SecondarySurface, contentColor = BadgeColors.Pink)
         ) { Text("取消传输") }
         Text("请勿断开蓝牙", color = BadgeColors.Muted)
     } else {

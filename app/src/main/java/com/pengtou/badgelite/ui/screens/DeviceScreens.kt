@@ -3,6 +3,7 @@ package com.pengtou.badgelite.ui.screens
 import android.graphics.Bitmap
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -59,6 +61,7 @@ import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.BadgeTextField
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SettingRow
+import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -72,7 +75,7 @@ fun ColumnScope.DevicePageScreen(
     Box(modifier = Modifier.fillMaxWidth()) {
         BackLinkButton(enabled = !state.testing) { vm.closeDevice() }
     }
-    Text("我的设备", fontSize = 26.sp, color = Color.White, modifier = Modifier.align(Alignment.Start))
+    Text("我的设备", fontSize = 26.sp, color = BadgeColors.TextPrimary, modifier = Modifier.align(Alignment.Start))
     Text(state.bleInfo, fontSize = 15.sp, color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
     if (state.speedResult.isNotEmpty()) {
         Text(state.speedResult, fontSize = 14.sp, color = BadgeColors.Pink, modifier = Modifier.align(Alignment.Start))
@@ -101,17 +104,19 @@ fun ColumnScope.DevicePageScreen(
         }
         SettingRow("设备图库", "${vm.deviceItems().size} 张", enabled = !busy) { vm.openDeviceGallery() }
 
+        val carouselRowShape = RoundedCornerShape(14.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(60.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .clip(carouselRowShape)
                 .background(BadgeColors.Panels)
+                .border(1.dp, BadgeColors.PanelBorder, carouselRowShape)
                 .clickable(enabled = !busy) { vm.toggleIntervalPicker() }
                 .padding(horizontal = 17.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("自动轮播", color = Color.White, fontSize = 16.sp)
+            Text("自动轮播", color = BadgeColors.TextMain, fontSize = 16.sp, fontWeight = FontWeight.Medium)
             Spacer(modifier = Modifier.weight(1f))
             Text(
                 text = intervalLabel(state.status?.carousel ?: 0) + if (state.intervalOpen) "  −" else "  ›",
@@ -130,8 +135,20 @@ fun ColumnScope.DevicePageScreen(
                     Button(
                         onClick = { vm.selectCarouselInterval(sec) },
                         enabled = !busy,
+                        border = if (selected) null else secondaryButtonBorder(),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (selected) BadgeColors.PrimaryBtn else BadgeColors.Panels
+                            containerColor = if (selected) BadgeColors.PrimaryBtn else BadgeColors.SecondarySurface,
+                            contentColor = if (selected) Color.White else BadgeColors.TextMain,
+                            disabledContainerColor = if (selected) {
+                                BadgeColors.PrimaryBtn.copy(alpha = 0.45f)
+                            } else {
+                                BadgeColors.SecondarySurface.copy(alpha = 0.55f)
+                            },
+                            disabledContentColor = if (selected) {
+                                Color.White.copy(alpha = 0.6f)
+                            } else {
+                                BadgeColors.Muted.copy(alpha = 0.6f)
+                            }
                         )
                     ) { Text(intervalLabel(sec)) }
                 }
@@ -157,7 +174,11 @@ fun ColumnScope.DevicePageScreen(
                 enabled = !busy,
                 valueRange = 20f..100f,
                 steps = 15,
-                colors = SliderDefaults.colors(thumbColor = BadgeColors.Pink, activeTrackColor = BadgeColors.Pink),
+                colors = SliderDefaults.colors(
+                    thumbColor = BadgeColors.Pink,
+                    activeTrackColor = BadgeColors.Pink,
+                    inactiveTrackColor = BadgeColors.SliderInactiveTrack
+                ),
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -188,7 +209,7 @@ fun ColumnScope.DeviceGalleryEditScreen(state: BadgeUiState, vm: BadgeViewModel)
     val slot = state.editSlot
     if (slot <= 0) return
     val preview = state.previews[slot]
-    Text("修改设备作品名", color = Color.White, fontSize = 22.sp)
+    Text("修改设备作品名", color = BadgeColors.TextPrimary, fontSize = 22.sp)
     if (preview != null) {
         Image(
             bitmap = preview.asImageBitmap(),
@@ -203,7 +224,8 @@ fun ColumnScope.DeviceGalleryEditScreen(state: BadgeUiState, vm: BadgeViewModel)
         Button(
             onClick = { vm.readOriginalHd() },
             enabled = !state.operation,
-            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels, contentColor = BadgeColors.Pink)
+            border = secondaryButtonBorder(),
+            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.SecondarySurface, contentColor = BadgeColors.Pink)
         ) { Text("从吧唧读取高清图") }
     }
     BadgeTextField(
@@ -218,12 +240,24 @@ fun ColumnScope.DeviceGalleryEditScreen(state: BadgeUiState, vm: BadgeViewModel)
         Button(
             onClick = { vm.moveDeviceItem(slot, -1) },
             enabled = !state.operation && idx > 0,
-            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels)
+            border = secondaryButtonBorder(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = BadgeColors.SecondarySurface,
+                contentColor = BadgeColors.TextMain,
+                disabledContainerColor = BadgeColors.SecondarySurface.copy(alpha = 0.55f),
+                disabledContentColor = BadgeColors.Muted.copy(alpha = 0.6f)
+            )
         ) { Text("向前移") }
         Button(
             onClick = { vm.moveDeviceItem(slot, 1) },
             enabled = !state.operation && idx >= 0 && idx < items.size - 1,
-            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels)
+            border = secondaryButtonBorder(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = BadgeColors.SecondarySurface,
+                contentColor = BadgeColors.TextMain,
+                disabledContainerColor = BadgeColors.SecondarySurface.copy(alpha = 0.55f),
+                disabledContentColor = BadgeColors.Muted.copy(alpha = 0.6f)
+            )
         ) { Text("向后移") }
     }
     TextButton(enabled = !state.operation && !state.sending, onClick = { vm.requestDeleteDeviceItem(slot) }) {
@@ -254,7 +288,7 @@ fun DeviceGalleryGridScreen(
         }
         item(key = "title", span = { GridItemSpan(maxLineSpan) }) {
             CenteredRow {
-                Text(if (state.replacing) "选择要替换的图片" else "设备图库", color = Color.White, fontSize = 23.sp)
+                Text(if (state.replacing) "选择要替换的图片" else "设备图库", color = BadgeColors.TextPrimary, fontSize = 23.sp)
             }
         }
         item(key = "summary", span = { GridItemSpan(maxLineSpan) }) {
@@ -271,7 +305,8 @@ fun DeviceGalleryGridScreen(
                     Button(
                         onClick = { vm.syncPictures() },
                         enabled = !state.operation,
-                        colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels, contentColor = BadgeColors.Pink)
+                        border = secondaryButtonBorder(),
+                        colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.SecondarySurface, contentColor = BadgeColors.Pink)
                     ) { Text("刷新预览") }
                 }
             }
@@ -316,11 +351,13 @@ private fun DeviceSlotCard(
     detail: Int,
     operation: Boolean
 ) {
+    val cardShape = RoundedCornerShape(18.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
+            .clip(cardShape)
             .background(BadgeColors.Card)
+            .border(1.dp, BadgeColors.PanelBorder, cardShape)
             .padding(8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -336,12 +373,12 @@ private fun DeviceSlotCard(
             Image(
                 painter = painterResource(R.drawable.ic_device),
                 contentDescription = null,
-                modifier = Modifier.size(98.dp).alpha(0.45f)
+                modifier = Modifier.size(98.dp).alpha(if (BadgeColors.IsDark) 0.45f else 0.72f)
             )
         }
         Text(
             text = title,
-            color = Color.White,
+            color = BadgeColors.TextPrimary,
             fontSize = 15.sp,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
@@ -356,8 +393,9 @@ private fun DeviceSlotCard(
                     else vm.control("S$slot")
                 },
                 enabled = !operation,
+                border = secondaryButtonBorder(),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels, contentColor = BadgeColors.Pink)
+                colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.SecondarySurface, contentColor = BadgeColors.Pink)
             ) {
                 Text(
                     text = if (replacing) "替换" else if (slotTitle == "展示中") "展示中" else "展示",
@@ -390,7 +428,7 @@ fun ColumnScope.DeviceNetworkScreen(state: BadgeUiState, vm: BadgeViewModel) {
     Box(modifier = Modifier.fillMaxWidth()) {
         BackLinkButton { vm.closeNetworkPage() }
     }
-    Text("吧唧网络", fontSize = 25.sp, color = Color.White, modifier = Modifier.align(Alignment.Start))
+    Text("吧唧网络", fontSize = 25.sp, color = BadgeColors.TextPrimary, modifier = Modifier.align(Alignment.Start))
     Text(
         text = state.networkInfo.ifEmpty { "正在读取网络状态…" },
         color = BadgeColors.Muted,
@@ -402,12 +440,19 @@ fun ColumnScope.DeviceNetworkScreen(state: BadgeUiState, vm: BadgeViewModel) {
         Button(
             onClick = { vm.refreshNetworkStatus() },
             enabled = !state.operation,
-            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels)
+            border = secondaryButtonBorder(),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = BadgeColors.SecondarySurface,
+                contentColor = BadgeColors.TextMain,
+                disabledContainerColor = BadgeColors.SecondarySurface.copy(alpha = 0.55f),
+                disabledContentColor = BadgeColors.Muted.copy(alpha = 0.6f)
+            )
         ) { Text("刷新状态") }
         Button(
             onClick = { vm.scanNetworks() },
             enabled = !state.operation,
-            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.Panels, contentColor = BadgeColors.Pink)
+            border = secondaryButtonBorder(),
+            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.SecondarySurface, contentColor = BadgeColors.Pink)
         ) { Text("扫描附近网络") }
     }
     Text(
@@ -431,18 +476,20 @@ fun ColumnScope.DeviceNetworkScreen(state: BadgeUiState, vm: BadgeViewModel) {
         Text(state.scanHint, color = BadgeColors.Muted, fontSize = 13.sp, modifier = Modifier.align(Alignment.Start))
     }
     state.nearby.forEach { ap ->
+        val apShape = RoundedCornerShape(12.dp)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
+                .clip(apShape)
                 .background(BadgeColors.Panels)
+                .border(1.dp, BadgeColors.PanelBorder, apShape)
                 .clickable { vm.selectNearbyNetwork(ap) }
                 .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = ap.name,
-                color = Color.White,
+                color = BadgeColors.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
