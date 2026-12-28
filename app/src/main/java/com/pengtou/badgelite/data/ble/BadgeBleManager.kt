@@ -43,6 +43,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -50,6 +52,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -68,6 +71,27 @@ interface BadgeBleListener {
     fun onProgress(done: Int, total: Int)
 }
 
+class ThumbnailInterruptedException : Exception("已中断图片读取")
+
+data class ReadBenchmarkResult(
+    val slot: Int,
+    val bytes: Int,
+    val elapsedMs: Long,
+    val packets: Int,
+    val maxPayloadBytes: Int,
+    val direct: Boolean,
+    val burst: Boolean = false
+)
+
+private class ThumbnailBurstUnsupportedException : Exception()
+
+private data class ImageReadResult(
+    val data: ByteArray,
+    val packets: Int,
+    val maxPayloadBytes: Int,
+    val burst: Boolean
+)
+
 @SuppressLint("MissingPermission")
 class BadgeBleManager(
     context: Context,
@@ -77,6 +101,7 @@ class BadgeBleManager(
 ) {
     companion object {
         private const val TAG = "BadgeBle"
+        private const val UPLOAD_BURST_WINDOW = 12
         private const val READ_FAILED_MESSAGE = "蓝牙读取失败，请重新开启吧唧传图并连接"
         private const val WRITE_FAILED_MESSAGE = "蓝牙写入失败，请重新开启吧唧传图并连接"
         private val EXT_CMD_PREFIX = Regex("^[OW]")
@@ -120,6 +145,42 @@ class BadgeBleManager(
     private var trustedWriteJob: Job? = null // guarded by trustedLock
     @Volatile private var foreground: Boolean = false
     @Volatile private var manualStop: Boolean = false
+    private var btStateReceiverRegistered: Boolean = false
+
+    private val btStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context, intent: Intent) {
+            if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)) {
+                BluetoothAdapter.STATE_TURNING_OFF, BluetoothAdapter.STATE_OFF -> {
+                    clearRetry()
+                    stopScan()
+                    val s = link
+                    if (s != null) drop(s, "蓝牙已关闭", scheduleAutoRetry = false)
+                    else publishState(false, "蓝牙已关闭")
+                }
+                BluetoothAdapter.STATE_ON -> {
+                    synchronized(retryLock) { retryDelayMs = 1500L }
+                    if (foreground && !manualStop && link == null && trusted != null) {
+                        reconnectInternal(requireNotStopped = true)
+                    }
+                }
+            }
+        }
+    }
+
+    init {
+        try {
+            ContextCompat.registerReceiver(
+                appContext,
+                btStateReceiver,
+                IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED),
+                ContextCompat.RECEIVER_EXPORTED
+            )
+            btStateReceiverRegistered = true
+        } catch (_: Throwable) {
+            btStateReceiverRegistered = false
+        }
+    }
 
     private var retryTimerJob: Job? = null
     private var retryDelayMs: Long = 1500L
@@ -159,6 +220,7 @@ class BadgeBleManager(
         @Volatile var ackPredicate: ((String) -> Boolean)? = null
         @Volatile var ackDeferred: CompletableDeferred<String>? = null
         @Volatile var thumbDeferred: CompletableDeferred<ByteArray>? = null
+        @Volatile var thumbChannel: Channel<ByteArray>? = null
 
         @Volatile var connectTimeoutJob: Job? = null
         @Volatile var bondReceiver: BroadcastReceiver? = null
@@ -172,6 +234,7 @@ class BadgeBleManager(
             pendingMtu?.completeExceptionally(err)
             ackDeferred?.completeExceptionally(err)
             thumbDeferred?.completeExceptionally(err)
+            thumbChannel?.close(err)
         }
     }
 
@@ -365,7 +428,23 @@ class BadgeBleManager(
         }
     }
 
+    private fun findConnectedGattDevice(id: String): BluetoothDevice? {
+        if (!hasBlePermissions()) return null
+        return try {
+            btManager?.getConnectedDevices(BluetoothProfile.GATT)
+                ?.firstOrNull { it.address.equals(id, ignoreCase = true) }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     fun reconnect() {
+        synchronized(retryLock) { retryDelayMs = 1500L }
+        val stale = link
+        if (stale != null) {
+            if (stale.ready) return
+            drop(stale, "正在重新连接…", scheduleAutoRetry = false)
+        }
         reconnectInternal(requireNotStopped = false)
     }
 
@@ -375,7 +454,7 @@ class BadgeBleManager(
 
     private fun reconnectInternal(requireNotStopped: Boolean) {
         var failed = false
-        var scan = false
+        var directRef: BondRef? = null
         synchronized(scanLock) {
             val ref = trusted ?: return
             if (!foreground || link != null) return
@@ -386,13 +465,23 @@ class BadgeBleManager(
             if (!hasBlePermissions() || adapter?.isEnabled != true || !isBonded(ref.id)) {
                 failed = true
             } else {
-                scan = true
+                directRef = ref
             }
         }
         if (failed) {
             publishState(false, "请检查蓝牙、附近设备权限与系统配对；配对已失效时请重新绑定")
             scheduleRetry()
-        } else if (scan) {
+            return
+        }
+        val ref = directRef ?: return
+        val btDev = findConnectedGattDevice(ref.id) ?: try {
+            adapter?.getRemoteDevice(ref.id.uppercase(Locale.ROOT))
+        } catch (_: Throwable) {
+            null
+        }
+        if (btDev != null) {
+            open(btDev, BadgeDevice(id = ref.id, name = ref.name, rssi = 0), automatic = true)
+        } else {
             beginScan(auto = true)
         }
     }
@@ -600,7 +689,7 @@ class BadgeBleManager(
 
         val s = Session(btDevice, device, automatic)
         s.connectTimeoutJob = scope.launch(start = CoroutineStart.LAZY) {
-            delay(if (automatic) 25000L else 90000L)
+            delay(if (automatic) 12000L else 90000L)
             drop(s, "连接或配对超时，请重新连接")
         }
 
@@ -760,7 +849,12 @@ class BadgeBleManager(
     private fun handleNotification(s: Session, ch: BluetoothGattCharacteristic, bytes: ByteArray) {
         if (ch.uuid != BadgeProtocol.STA_UUID) return
         if (bytes.isNotEmpty() && (bytes[0].toInt() and 0xFF) == 0x54) {
-            s.thumbDeferred?.complete(bytes)
+            val ch = s.thumbChannel
+            if (ch != null) {
+                ch.trySend(bytes)
+            } else {
+                s.thumbDeferred?.complete(bytes)
+            }
             return
         }
         val line = String(bytes, Charsets.UTF_8).trim()
@@ -1039,7 +1133,7 @@ class BadgeBleManager(
         }
     }
 
-    private fun drop(s: Session, reason: String) {
+    private fun drop(s: Session, reason: String, scheduleAutoRetry: Boolean = true) {
         var gatt: BluetoothGatt? = null
         var receiver: BroadcastReceiver? = null
         synchronized(eventLock) {
@@ -1064,7 +1158,7 @@ class BadgeBleManager(
             try { appContext.unregisterReceiver(receiver) } catch (_: Throwable) {}
         }
         closeGatt(s, gatt)
-        scheduleRetry()
+        if (scheduleAutoRetry) scheduleRetry()
     }
 
     fun disconnect() {
@@ -1072,7 +1166,7 @@ class BadgeBleManager(
         clearRetry()
         stopScan()
         val s = link
-        if (s != null) drop(s, "已断开")
+        if (s != null) drop(s, "已断开", scheduleAutoRetry = false)
         else publishState(false, "未连接")
     }
 
@@ -1080,8 +1174,12 @@ class BadgeBleManager(
         manualStop = true
         clearRetry()
         stopScan()
+        if (btStateReceiverRegistered) {
+            btStateReceiverRegistered = false
+            try { appContext.unregisterReceiver(btStateReceiver) } catch (_: Throwable) {}
+        }
         val s = link
-        if (s != null) drop(s, "已断开")
+        if (s != null) drop(s, "已断开", scheduleAutoRetry = false)
         scope.cancel()
     }
 
@@ -1308,9 +1406,15 @@ class BadgeBleManager(
         if (!isActive(s)) throw IllegalStateException("蓝牙已断开")
         if (direct && s.staChar != null) {
             val query = "${if (mini) 'U' else 'Q'}$slot,$offset".toByteArray(Charsets.UTF_8)
-            repeat(2) {
+            val supportsNoResp = (cmdChar.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+            repeat(2) { attempt ->
                 try {
-                    writeCharBytes(s, cmdChar, query, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT, 5000L, dropOnFailure = false)
+                    val writeType = if (attempt == 0 && supportsNoResp) {
+                        BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    } else {
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    }
+                    writeCharBytes(s, cmdChar, query, writeType, 5000L, dropOnFailure = false)
                     val data = readStaBytes(s, 5000L)
                     if (data.size > 6 && (data[0].toInt() and 0xFF) == 0x54) return data
                 } catch (e: CancellationException) {
@@ -1355,22 +1459,208 @@ class BadgeBleManager(
         }
     }
 
+    private suspend fun readJpegBurst(
+        s: Session,
+        slot: Int,
+        progress: ((Int) -> Unit)?,
+        shouldContinue: (() -> Boolean)?
+    ): ImageReadResult {
+        val cmdChar = s.cmdChar ?: throw IllegalStateException("蓝牙已断开")
+        if (!isActive(s)) throw IllegalStateException("蓝牙已断开")
+        val supportsNoResp = (cmdChar.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0
+        val channel = Channel<ByteArray>(capacity = 64)
+        val errDef = CompletableDeferred<String>()
+        s.thumbChannel = channel
+        s.ackPredicate = { it.startsWith("ERR ") }
+        s.ackDeferred = errDef
+        return try {
+            var offset = 0
+            var data = ByteArray(0)
+            var packets = 0
+            var maxPayload = 0
+            var stalledWindows = 0
+            var forceWriteWithResp = false
+            while (offset == 0 || offset < data.size) {
+                if (shouldContinue != null && !shouldContinue()) throw ThumbnailInterruptedException()
+                if (!isActive(s)) throw IllegalStateException("蓝牙已断开")
+                while (channel.tryReceive().isSuccess) {
+                    // 清空上一窗口迟到的残留分包
+                }
+                val windowStart = offset
+                val count = BadgeProtocol.THUMB_BURST_WINDOW
+                val cmd = BadgeProtocol.buildThumbBurstCommand(slot, offset, count)
+                    .toByteArray(Charsets.UTF_8)
+                var wrote = false
+                var usedNoResp = false
+                for (writeAttempt in 0 until 3) {
+                    if (!isActive(s)) throw IllegalStateException("蓝牙已断开")
+                    val tryNoResp = writeAttempt == 0 && !forceWriteWithResp && supportsNoResp
+                    val writeType = if (tryNoResp) {
+                        BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                    } else {
+                        BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    }
+                    try {
+                        writeCharBytes(s, cmdChar, cmd, writeType, 5000L, dropOnFailure = false)
+                        wrote = true
+                        usedNoResp = tryNoResp
+                        break
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        if (!isActive(s)) throw IllegalStateException("蓝牙已断开")
+                        delay(30L)
+                    }
+                }
+                if (!wrote) {
+                    stalledWindows++
+                    forceWriteWithResp = true
+                    if (stalledWindows >= 3) {
+                        drop(s, "设备响应超时，请重新连接")
+                        throw IllegalStateException("读取图片 $slot 超时，已接收 $offset 字节")
+                    }
+                    continue
+                }
+
+                var receivedInWindow = 0
+                var sawGap = false
+                while (receivedInWindow < count && (offset == 0 || offset < data.size)) {
+                    val timeoutMs = when {
+                        sawGap -> 250L
+                        receivedInWindow == 0 && usedNoResp -> 1000L
+                        receivedInWindow == 0 -> 2500L
+                        else -> 500L
+                    }
+                    val item = try {
+                        withTimeoutOrNull(timeoutMs) {
+                            kotlinx.coroutines.selects.select<Any> {
+                                channel.onReceive { it }
+                                errDef.onAwait { it }
+                            }
+                        }
+                    } catch (_: ClosedReceiveChannelException) {
+                        throw IllegalStateException("蓝牙已断开")
+                    } ?: break
+
+                    if (!isActive(s)) throw IllegalStateException("蓝牙已断开")
+                    if (item is String) {
+                        when (item) {
+                            "ERR thumb syntax" -> throw ThumbnailBurstUnsupportedException()
+                            "ERR thumb" -> throw IllegalStateException("该图片暂无 JPEG 预览，原图未变更")
+                            "ERR busy" -> throw IllegalStateException("设备正忙，请稍后重试")
+                            else -> throw IllegalStateException("设备拒绝读取图片，请检查传图授权")
+                        }
+                    }
+                    val packet = item as ByteArray
+                    if (packet.size <= 6 || (packet[0].toInt() and 0xFF) != 0x54) continue
+                    val pktSlot = packet[1].toInt() and 0xFF
+                    val pktOffset = (packet[2].toInt() and 0xFF) or ((packet[3].toInt() and 0xFF) shl 8)
+                    if (pktSlot != slot || pktOffset < offset) continue
+                    if (pktOffset > offset) {
+                        sawGap = true
+                        continue
+                    }
+                    val total = BadgeProtocol.parseThumbnailHeader(packet, slot, offset, data.size)
+                    val payloadLen = packet.size - 6
+                    if (offset == 0) data = ByteArray(total)
+                    System.arraycopy(packet, 6, data, offset, payloadLen)
+                    offset += payloadLen
+                    packets++
+                    receivedInWindow++
+                    maxPayload = maxOf(maxPayload, payloadLen)
+                    if (offset >= 2 && ((data[0].toInt() and 0xFF) != 0xFF || (data[1].toInt() and 0xFF) != 0xD8)) {
+                        throw IllegalStateException("设备图片不是 JPEG 格式")
+                    }
+                    progress?.invoke(((offset * 100L) / total).toInt().coerceIn(0, 100))
+                }
+
+                if (offset > windowStart) {
+                    stalledWindows = 0
+                    forceWriteWithResp = sawGap
+                } else {
+                    stalledWindows++
+                    forceWriteWithResp = true
+                    if (stalledWindows >= 3) {
+                        drop(s, "设备响应超时，请重新连接")
+                        throw IllegalStateException("读取图片 $slot 超时，已接收 $offset 字节")
+                    }
+                }
+            }
+            ImageReadResult(
+                data = data,
+                packets = packets,
+                maxPayloadBytes = maxPayload,
+                burst = true
+            )
+        } finally {
+            s.thumbChannel = null
+            s.ackPredicate = null
+            s.ackDeferred = null
+            channel.close()
+        }
+    }
+
+    private suspend fun readImageBytes(
+        s: Session,
+        status: BadgeStatus,
+        slot: Int,
+        mini: Boolean,
+        progress: ((Int) -> Unit)?,
+        shouldContinue: (() -> Boolean)?
+    ): ImageReadResult {
+        if (!mini && status.thumbBurst) {
+            try {
+                return readJpegBurst(s, slot, progress, shouldContinue)
+            } catch (_: ThumbnailBurstUnsupportedException) {
+                // 旧固件或未识别扩展参数时自动回退到单包读取
+            }
+        }
+        var offset = 0
+        var data = ByteArray(0)
+        var packets = 0
+        var maxPayload = 0
+        do {
+            if (shouldContinue != null && !shouldContinue()) throw ThumbnailInterruptedException()
+            val packet = thumbnailPacket(s, slot, offset, direct = status.qr, mini = mini)
+            val total = BadgeProtocol.parseThumbnailHeader(packet, slot, offset, data.size)
+            val payloadLen = packet.size - 6
+            if (offset == 0) data = ByteArray(total)
+            System.arraycopy(packet, 6, data, offset, payloadLen)
+            offset += payloadLen
+            packets++
+            maxPayload = maxOf(maxPayload, payloadLen)
+            if (!mini && offset >= 2 && ((data[0].toInt() and 0xFF) != 0xFF || (data[1].toInt() and 0xFF) != 0xD8)) {
+                throw IllegalStateException("设备图片不是 JPEG 格式")
+            }
+            progress?.invoke(((offset * 100L) / total).toInt().coerceIn(0, 100))
+        } while (offset < data.size)
+        return ImageReadResult(
+            data = data,
+            packets = packets,
+            maxPayloadBytes = maxPayload,
+            burst = false
+        )
+    }
+
     suspend fun thumbnail(
         slot: Int,
         full: Boolean = false,
         expectedCrc: String = "",
-        progress: ((Int) -> Unit)? = null
+        progress: ((Int) -> Unit)? = null,
+        shouldContinue: (() -> Boolean)? = null
     ): Bitmap {
         if (slot !in 1..24) throw IllegalArgumentException("图片位置无效")
         val s = reserve()
+        var highPriority = false
         return try {
             val status = readStatusLine(s).status
             if (!status.thumbnail) throw IllegalStateException("当前固件不支持读取图片")
             if (status.kind != 0) throw IllegalStateException("设备正忙，请稍后重试")
             if (!status.occupied.split(',').contains(slot.toString())) throw IllegalStateException("图片已不存在，请刷新图库")
             var mini = !full && status.mini == 48
-            if (full && !status.qr) throw IllegalStateException("当前设备不支持高清读取")
+            if (full && !status.qr && !status.thumbBurst) throw IllegalStateException("当前设备不支持高清读取")
             if (mini) {
+                if (shouldContinue != null && !shouldContinue()) throw ThumbnailInterruptedException()
                 try {
                     request(s, "V$slot", "OK mini $slot")
                 } catch (ce: CancellationException) {
@@ -1382,26 +1672,18 @@ class BadgeBleManager(
                 }
             }
 
-            var offset = 0
-            var data = ByteArray(0)
-            do {
-                val packet = thumbnailPacket(s, slot, offset, direct = status.qr, mini = mini)
-                val total = BadgeProtocol.parseThumbnailHeader(packet, slot, offset, data.size)
-                val payloadLen = packet.size - 6
-                if (offset == 0) data = ByteArray(total)
-                System.arraycopy(packet, 6, data, offset, payloadLen)
-                offset += payloadLen
-                progress?.invoke(offset * 100 / total)
-                if (!mini && offset >= 2 && ((data[0].toInt() and 0xFF) != 0xFF || (data[1].toInt() and 0xFF) != 0xD8)) {
-                    throw IllegalStateException("设备图片不是 JPEG 格式")
-                }
-            } while (offset < data.size)
+            if (!mini) {
+                highPriority = true
+                try { s.gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Throwable) {}
+            }
+
+            val data = readImageBytes(s, status, slot, mini, progress, shouldContinue).data
 
             if (mini) {
                 if (data.size != 48 * 48 * 2) throw IllegalStateException("缩略图长度错误")
                 withContext(Dispatchers.Default) { imageProcessor.rgb565LeToBitmap(data, 48) }
             } else {
-                if ((data[offset - 2].toInt() and 0xFF) != 0xFF || (data[offset - 1].toInt() and 0xFF) != 0xD9) {
+                if ((data[data.size - 2].toInt() and 0xFF) != 0xFF || (data[data.size - 1].toInt() and 0xFF) != 0xD9) {
                     throw IllegalStateException("图片不完整，请重新读取")
                 }
                 withContext(Dispatchers.Default) {
@@ -1413,6 +1695,9 @@ class BadgeBleManager(
                 }
             }
         } finally {
+            if (highPriority) {
+                try { s.gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) } catch (_: Throwable) {}
+            }
             s.busy.set(false)
         }
     }
@@ -1442,12 +1727,11 @@ class BadgeBleManager(
             checkActive(s)
             val end = minOf(total, sent + chunk)
             count++
-            val burst = fast && count % 4 != 0 && end != total
+            val burst = fast && count % UPLOAD_BURST_WINDOW != 0 && end != total
             val type = if (burst) BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
             else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             writeCharBytes(s, dat, data.copyOfRange(sent, end), type, 8000L, dropOnFailure = false)
             sent = end
-            if (burst) delay(8L)
             if (!burst && (sent - s.received >= 16384 || sent == total)) {
                 val line = readStatusLine(s).line
                 if (BadgeProtocol.numberField(line, "kind") != kind ||
@@ -1476,6 +1760,48 @@ class BadgeBleManager(
             throw IllegalArgumentException("测速需要 466×466 RGB565 图片")
         }
         return withContext(Dispatchers.Default) { transfer(0, rgb565).bytes }
+    }
+
+    suspend fun benchmarkRead(progress: ((Int) -> Unit)? = null): ReadBenchmarkResult {
+        val s = reserve()
+        var highPriority = false
+        return try {
+            val status = readStatusLine(s).status
+            if (!status.thumbnail) throw IllegalStateException("当前固件不支持读取图片")
+            if (status.kind != 0) throw IllegalStateException("设备正忙，请稍后重试")
+            val occupied = BadgeProtocol.deviceOrderedItems(status, emptyList())
+            val slot = if (status.slot in occupied) {
+                status.slot
+            } else {
+                occupied.firstOrNull()
+                    ?: throw IllegalStateException("吧唧图库暂无图片，请先发送一张图片再测回读")
+            }
+
+            highPriority = true
+            try { s.gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Throwable) {}
+
+            val startNs = System.nanoTime()
+            val result = readImageBytes(s, status, slot, mini = false, progress = progress, shouldContinue = null)
+            val data = result.data
+            if ((data[data.size - 2].toInt() and 0xFF) != 0xFF || (data[data.size - 1].toInt() and 0xFF) != 0xD9) {
+                throw IllegalStateException("图片不完整，请重新读取")
+            }
+            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+            ReadBenchmarkResult(
+                slot = slot,
+                bytes = data.size,
+                elapsedMs = elapsedMs,
+                packets = result.packets,
+                maxPayloadBytes = result.maxPayloadBytes,
+                direct = status.qr,
+                burst = result.burst
+            )
+        } finally {
+            if (highPriority) {
+                try { s.gatt?.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) } catch (_: Throwable) {}
+            }
+            s.busy.set(false)
+        }
     }
 
     private data class TransferResult(val bytes: Int, val crc: String)

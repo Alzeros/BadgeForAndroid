@@ -54,6 +54,7 @@ import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.BadgeTextField
+import com.pengtou.badgelite.ui.theme.GifBadgePill
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SegmentedControl
 import com.pengtou.badgelite.ui.theme.SettingRow
@@ -292,7 +293,19 @@ private fun GalleryCard(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
-            WorkCircleImage(id = id, photos = photos, modifier = Modifier.fillMaxWidth())
+            WorkCircleImage(
+                id = id,
+                photos = photos,
+                modifier = Modifier.fillMaxWidth(),
+                maxGifEdgePx = 240
+            )
+            if (LocalWorksLogic.isGifWork(id, photos)) {
+                GifBadgePill(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                )
+            }
             if (selecting) {
                 Box(
                     modifier = Modifier
@@ -378,8 +391,15 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
         ) { Text("取消传输") }
         Text("请勿断开蓝牙", color = BadgeColors.Muted)
     } else {
-        PrimaryActionButton("发送到我的吧唧", enabled = !state.operation) { vm.chooseSlotAndSend(id) }
-        PrimaryActionButton("万人同频", enabled = !state.operation && !state.sending) { vm.openCast(id) }
+        val isGif = LocalWorksLogic.isGifWork(id, state.photos)
+        PrimaryActionButton(
+            label = if (isGif) "发送到我的吧唧（GIF 同步待接入）" else "发送到我的吧唧",
+            enabled = !state.operation && !isGif
+        ) { vm.chooseSlotAndSend(id) }
+        PrimaryActionButton(
+            label = if (isGif) "万人同频（暂不支持 GIF）" else "万人同频",
+            enabled = !state.operation && !state.sending && !isGif
+        ) { vm.openCast(id) }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -412,7 +432,7 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
                 ),
                 modifier = Modifier.weight(1f).height(46.dp)
             ) {
-                Text("分享图片", fontSize = 14.sp, maxLines = 1)
+                Text(if (isGif) "分享动图" else "分享图片", fontSize = 14.sp, maxLines = 1)
             }
         }
         SettingRow("设为首页预览", "仅手机", enabled = !state.operation) { vm.setHomePreview(id) }

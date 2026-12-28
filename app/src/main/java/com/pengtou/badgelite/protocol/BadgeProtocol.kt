@@ -47,7 +47,8 @@ data class BadgeStatus(
     val jpg: Boolean = false,
     val mini: Int = -1,
     val qr: Boolean = false,
-    val auth: Int = -1
+    val auth: Int = -1,
+    val thumbBurst: Boolean = false
 )
 
 data class BatchSlotAssignment(
@@ -86,6 +87,7 @@ object BadgeProtocol {
     const val CMD_NET_STATUS = "W?"
     const val ACK_NET_STATUS = "OK wifi "
     const val ACK_NET_JOIN = "OK joining"
+    const val THUMB_BURST_WINDOW = 16
 
     private val MAC_REGEX = Regex("^([0-9a-f]{2}:){5}[0-9a-f]{2}$", RegexOption.IGNORE_CASE)
     private val OCC_REGEX = Regex("(?:^| )occ=(-|[123](?:,[123]){0,2})(?: |$)")
@@ -152,7 +154,8 @@ object BadgeProtocol {
             jpg = numberField(line, "jpg") == 1,
             mini = numberField(line, "mini"),
             qr = numberField(line, "qr") == 1,
-            auth = numberField(line, "auth")
+            auth = numberField(line, "auth"),
+            thumbBurst = numberField(line, "tb") == 1
         )
     }
 
@@ -305,6 +308,11 @@ object BadgeProtocol {
 
     fun verifySelectedSlot(afterSlot: Int, expectedSlot: Int) {
         if (afterSlot != expectedSlot) throw IllegalStateException("当前槽位未确认")
+    }
+
+    fun buildThumbBurstCommand(slot: Int, offset: Int, count: Int = THUMB_BURST_WINDOW): String {
+        require(slot in 1..24 && offset >= 0 && count in 1..32) { "无效的批量读图参数" }
+        return "T$slot,$offset,$count"
     }
 
     fun parseThumbnailHeader(packet: ByteArray, expectedSlot: Int, expectedOffset: Int, previousTotal: Int): Int {

@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.sp
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
+import com.pengtou.badgelite.ui.homeModeLabel
 import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SettingRow
@@ -166,11 +167,11 @@ fun ColumnScope.HomeScreen(
         }
     }
 
-    val modeLabel = when {
-        state.connected -> "正在展示"
-        state.bound.isNotEmpty() && state.lastImage != null -> "上次同步"
-        else -> "手机预览 · 左右滑动切图"
-    }
+    val modeLabel = homeModeLabel(
+        connected = state.connected,
+        hasBoundLastImage = state.bound.isNotEmpty() && state.lastImage != null,
+        homeHdProgress = state.homeHdProgress
+    )
     val mainTitle = when {
         state.connected -> vm.titleForSlot(state.status?.slot ?: 0)
         state.bound.isNotEmpty() && state.lastImage != null -> state.lastName

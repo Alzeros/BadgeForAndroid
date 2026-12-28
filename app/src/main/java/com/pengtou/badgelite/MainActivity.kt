@@ -242,7 +242,7 @@ class MainActivity : ComponentActivity() {
         try {
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
             val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "image/png"
+                type = if (file.extension.equals("gif", ignoreCase = true)) "image/gif" else "image/png"
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, title)
                 clipData = ClipData.newRawUri(title, uri)

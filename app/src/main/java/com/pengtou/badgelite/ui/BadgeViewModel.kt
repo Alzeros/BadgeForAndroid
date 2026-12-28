@@ -11,6 +11,7 @@ import com.pengtou.badgelite.data.ai.GenerateResult
 import com.pengtou.badgelite.data.ai.ModelsResult
 import com.pengtou.badgelite.data.ble.BadgeBleListener
 import com.pengtou.badgelite.data.ble.BadgeBleManager
+import com.pengtou.badgelite.data.ble.ThumbnailInterruptedException
 import com.pengtou.badgelite.data.cast.WifiCastServer
 import com.pengtou.badgelite.data.image.BadgeFrameStyle
 import com.pengtou.badgelite.data.image.ImageProcessor
@@ -96,6 +97,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var loadedSlot: Int = -1
     private var homeThumbFailKey: String? = null
     private var homeThumbFailAtMs: Long = 0L
+    private var homeHdFailKey: String? = null
+    private var homeHdFailAtMs: Long = 0L
     private val syncGeneration = AtomicInteger(0)
     private val networkGeneration = AtomicInteger(0)
     private val cropGeneration = AtomicInteger(0)
@@ -149,6 +152,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         networkGeneration.incrementAndGet()
                         loadedSlot = -1
                         homeThumbFailKey = null
+                        homeHdFailKey = null
                         _ui.update { st ->
                             st.copy(
                                 connected = false,
@@ -158,6 +162,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                                 metadata = emptyMap(),
                                 editSlot = 0,
                                 syncMessage = "",
+                                homeHdProgress = -1,
                                 order = emptyList(),
                                 passphrase = "",
                                 networkPage = false
@@ -274,14 +279,14 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         castGeneration.incrementAndGet()
         val server = activeCast
         activeCast = null
-        if (server != null) {
-            // viewModelScope is already cancelled before onCleared(); stop on an independent
-            // IO coroutine so sockets are still released.
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    server.stopImmediate()
-                } catch (_: Throwable) {
-                }
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                server?.stopImmediate()
+            } catch (_: Throwable) {
+            }
+            try {
+                imageProcessor.clearCropGifDrafts()
+            } catch (_: Throwable) {
             }
         }
         ble.close()
@@ -386,7 +391,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     private fun homePollValid(gen: Int, dev: String): Boolean {
         if (gen != syncGeneration.get() || dev != deviceId) return false
         val st = _ui.value
-        return st.connected && st.tab == 0 && !st.deviceOpen && !st.sending && !st.operation
+        return st.connected && st.tab == 0 && !st.deviceOpen && !st.galleryOpen && !st.sending && !st.operation
     }
 
     private suspend fun pollHome() {
@@ -421,7 +426,14 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             val existingMeta = _ui.value.metadata[slot]
             val metaChanged = meta != null && existingMeta != null && existingMeta.crc != meta.crc
             val inMemory = if (metaChanged) null else _ui.value.previews[slot]
-            if (inMemory != null && loadedSlot == slot) {
+            val failKey = "$dev:$slot:${meta?.crc.orEmpty()}"
+            val nowMs = System.currentTimeMillis()
+            val supportsHd = status.qr || status.thumbBurst
+            val hdInCooldown = homeHdFailKey == failKey &&
+                nowMs - homeHdFailAtMs < HOME_THUMB_RETRY_COOLDOWN_MS
+            if (inMemory != null && loadedSlot == slot &&
+                (isHdPreviewWidth(inMemory.width) || !supportsHd || hdInCooldown)
+            ) {
                 if (meta != null) putMeta(meta)
                 return
             }
@@ -439,32 +451,73 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             }
 
             var fetchedFromDevice = false
-            val failKey = "$dev:$slot:${meta?.crc.orEmpty()}"
-            val nowMs = System.currentTimeMillis()
             if (preview == null && status.thumbnail) {
-                val inCooldown = homeThumbFailKey == failKey &&
-                    nowMs - homeThumbFailAtMs < HOME_THUMB_RETRY_COOLDOWN_MS
-                if (!inCooldown) {
-                    val fetched = try {
-                        ble.thumbnail(slot)
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (_: Throwable) {
-                        null
+                if (status.thumbBurst) {
+                    if (!hdInCooldown) {
+                        _ui.update { it.copy(homeHdProgress = 0) }
+                        val fetched = try {
+                            ble.thumbnail(
+                                slot = slot,
+                                full = true,
+                                expectedCrc = meta?.crc.orEmpty(),
+                                progress = { pct ->
+                                    if (homePollValid(gen, dev) && _ui.value.status?.slot == slot) {
+                                        _ui.update { it.copy(homeHdProgress = pct) }
+                                    }
+                                },
+                                shouldContinue = { homePollValid(gen, dev) && _ui.value.status?.slot == slot }
+                            )
+                        } catch (_: ThumbnailInterruptedException) {
+                            return
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
+                        } finally {
+                            _ui.update { it.copy(homeHdProgress = -1) }
+                        }
+                        if (fetched != null) {
+                            preview = fetched
+                            fetchedFromDevice = true
+                            homeThumbFailKey = null
+                            homeHdFailKey = null
+                        } else {
+                            homeHdFailKey = failKey
+                            homeHdFailAtMs = System.currentTimeMillis()
+                        }
                     }
-                    if (fetched != null) {
-                        preview = fetched
-                        fetchedFromDevice = true
-                        homeThumbFailKey = null
-                    } else {
-                        homeThumbFailKey = failKey
-                        homeThumbFailAtMs = nowMs
+                } else {
+                    val inCooldown = homeThumbFailKey == failKey &&
+                        nowMs - homeThumbFailAtMs < HOME_THUMB_RETRY_COOLDOWN_MS
+                    if (!inCooldown) {
+                        val fetched = try {
+                            ble.thumbnail(
+                                slot = slot,
+                                shouldContinue = { homePollValid(gen, dev) && _ui.value.status?.slot == slot }
+                            )
+                        } catch (_: ThumbnailInterruptedException) {
+                            return
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (fetched != null) {
+                            preview = fetched
+                            fetchedFromDevice = true
+                            homeThumbFailKey = null
+                        } else {
+                            homeThumbFailKey = failKey
+                            homeThumbFailAtMs = nowMs
+                        }
                     }
                 }
             }
 
             val finalPreview = preview
             val finalMeta = meta
+            val markLoaded = (finalPreview != null &&
+                (isHdPreviewWidth(finalPreview.width) || !supportsHd || hdInCooldown)) || !status.thumbnail
             var committed = false
             synchronized(stateLock) {
                 if (homePollValid(gen, dev) && _ui.value.status?.slot == slot) {
@@ -489,7 +542,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                             lastImage = finalPreview ?: curState.lastImage
                         )
                     }
-                    if (finalPreview != null || !status.thumbnail) {
+                    if (markLoaded) {
                         loadedSlot = slot
                     }
                     lastDevice = dev
@@ -505,10 +558,71 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 return
             }
             if (fetchedFromDevice && finalMeta != null && finalPreview != null) {
-                val toSave = finalPreview
-                viewModelScope.launch {
+                try {
+                    galleryCache.save(dev, finalMeta, finalPreview)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                }
+            }
+
+            if (finalPreview != null &&
+                !isHdPreviewWidth(finalPreview.width) &&
+                supportsHd &&
+                !hdInCooldown &&
+                homePollValid(gen, dev) &&
+                _ui.value.status?.slot == slot
+            ) {
+                _ui.update { it.copy(homeHdProgress = 0) }
+                val hdBmp = try {
+                    ble.thumbnail(
+                        slot = slot,
+                        full = true,
+                        expectedCrc = finalMeta?.crc.orEmpty(),
+                        progress = { pct ->
+                            if (homePollValid(gen, dev) && _ui.value.status?.slot == slot) {
+                                _ui.update { it.copy(homeHdProgress = pct) }
+                            }
+                        },
+                        shouldContinue = { homePollValid(gen, dev) && _ui.value.status?.slot == slot }
+                    )
+                } catch (_: ThumbnailInterruptedException) {
+                    return
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    homeHdFailKey = failKey
+                    homeHdFailAtMs = System.currentTimeMillis()
+                    return
+                } finally {
+                    _ui.update { it.copy(homeHdProgress = -1) }
+                }
+                homeHdFailKey = null
+                var hdCommitted = false
+                synchronized(stateLock) {
+                    if (homePollValid(gen, dev) && _ui.value.status?.slot == slot) {
+                        _ui.update { curState ->
+                            curState.copy(
+                                previews = curState.previews + (slot to hdBmp),
+                                lastImage = hdBmp
+                            )
+                        }
+                        loadedSlot = slot
+                        lastDevice = dev
+                        hdCommitted = true
+                    }
+                }
+                if (!hdCommitted) {
+                    if (!_ui.value.previews.values.contains(hdBmp) && !hdBmp.isRecycled) {
+                        hdBmp.recycle()
+                    }
+                    return
+                }
+                if (finalMeta != null) {
                     try {
-                        galleryCache.save(dev, finalMeta, toSave)
+                        galleryCache.save(dev, finalMeta, hdBmp)
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (_: Throwable) {
                     }
                 }
@@ -686,20 +800,59 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun testSpeed() {
         val st = _ui.value
-        if (!st.connected || st.sending || st.operation) return
-        _ui.update { it.copy(sending = true, testing = true, sentPercent = 0, speedResult = "") }
+        if (!st.connected || st.sending || st.operation || st.testing) return
+        _ui.update { it.copy(sending = true, testing = true, testingRead = false, sentPercent = 0, speedResult = "") }
         viewModelScope.launch {
-            val start = System.currentTimeMillis()
             try {
+                var tries = 0
+                while (polling && tries < 40) { delay(50L); tries++ }
+                val start = System.currentTimeMillis()
                 val frame = imageProcessor.prepareFrame(0, _ui.value.photos)
                 val bytes = ble.benchmark(frame)
-                val sec = "%.1f".format(Locale.ROOT, (System.currentTimeMillis() - start) / 1000.0)
-                val kb = "%.1f".format(Locale.ROOT, bytes / 1024.0)
-                _ui.update { it.copy(speedResult = "实测 $kb KB · $sec 秒（不写入槽位）") }
+                _ui.update { it.copy(speedResult = formatUploadSpeedResult(bytes, System.currentTimeMillis() - start)) }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Throwable) {
                 _ui.update { it.copy(speedResult = e.message ?: "测速中断") }
             } finally {
-                _ui.update { it.copy(testing = false, sending = false) }
+                _ui.update { it.copy(testing = false, testingRead = false, sending = false) }
+            }
+        }
+    }
+
+    fun testReadSpeed() {
+        val st = _ui.value
+        if (!st.connected || st.sending || st.operation || st.testing) return
+        _ui.update { it.copy(sending = true, testing = true, testingRead = true, sentPercent = 0, speedResult = "") }
+        viewModelScope.launch {
+            try {
+                var tries = 0
+                while (polling && tries < 40) { delay(50L); tries++ }
+                val res = ble.benchmarkRead { pct ->
+                    _ui.update { it.copy(sentPercent = pct) }
+                }
+                _ui.update {
+                    it.copy(
+                        speedResult = formatReadSpeedResult(
+                            slot = res.slot,
+                            bytes = res.bytes,
+                            elapsedMs = res.elapsedMs,
+                            packets = res.packets,
+                            maxPayloadBytes = res.maxPayloadBytes,
+                            modeLabel = when {
+                                res.burst -> "流式"
+                                res.direct -> "直读"
+                                else -> "通知"
+                            }
+                        )
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                _ui.update { it.copy(speedResult = e.message ?: "回读测速中断") }
+            } finally {
+                _ui.update { it.copy(testing = false, testingRead = false, sending = false) }
             }
         }
     }
@@ -769,13 +922,16 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun syncPictures() {
+    fun syncPictures(hd: Boolean = false) {
         val st = _ui.value
         if (st.operation || st.sending || !st.connected) return
         val token = syncGeneration.incrementAndGet()
         _ui.update { it.copy(operation = true) }
         viewModelScope.launch {
             try {
+                var tries = 0
+                while (polling && tries < 40) { delay(50L); tries++ }
+                if (!syncSessionValid(token)) return@launch
                 val refreshed = ble.refresh()
                 commitStatus(refreshed, token)
                 if (!syncSessionValid(token)) return@launch
@@ -853,7 +1009,11 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                val cachedCount = ids.count { _ui.value.previews.containsKey(it) }
+                val isSatisfied: (Int) -> Boolean = { id ->
+                    val bmp = _ui.value.previews[id]
+                    bmp != null && (!hd || isHdPreviewWidth(bmp.width))
+                }
+                val cachedCount = ids.count(isSatisfied)
                 var fetchedCount = 0
                 var failedCount = 0
                 var lastError = ""
@@ -861,18 +1021,42 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 if (!refreshed.thumbnail) {
                     failedCount = (ids.size - cachedCount).coerceAtLeast(0)
                     if (failedCount > 0) lastError = "当前固件不支持读取图片预览"
+                } else if (hd && !refreshed.qr && !refreshed.thumbBurst) {
+                    failedCount = (ids.size - cachedCount).coerceAtLeast(0)
+                    if (failedCount > 0) lastError = "当前设备不支持高清读取"
                 } else {
                     for ((index, id) in ids.withIndex()) {
                         if (!syncSessionValid(token)) return@launch
                         val already = synchronized(stateLock) {
-                            syncSessionValid(token) && _ui.value.previews.containsKey(id)
+                            syncSessionValid(token) && isSatisfied(id)
                         }
                         if (already) continue
                         updateSyncState(token) {
-                            it.copy(syncMessage = "读取中（已处理 $index / ${ids.size}）")
+                            it.copy(
+                                syncMessage = if (hd) {
+                                    "读取高清（${index + 1} / ${ids.size}）"
+                                } else {
+                                    "读取中（已处理 $index / ${ids.size}）"
+                                }
+                            )
                         }
+                        val metaForSlot = synchronized(stateLock) { _ui.value.metadata[id] }
                         val bmp = try {
-                            ble.thumbnail(id)
+                            ble.thumbnail(
+                                slot = id,
+                                full = hd,
+                                expectedCrc = if (hd) metaForSlot?.crc.orEmpty() else "",
+                                progress = if (hd) {
+                                    { pct ->
+                                        updateSyncState(token) {
+                                            it.copy(syncMessage = "读取高清（${index + 1} / ${ids.size} · $pct%）")
+                                        }
+                                    }
+                                } else null,
+                                shouldContinue = { syncSessionValid(token) }
+                            )
+                        } catch (_: ThumbnailInterruptedException) {
+                            return@launch
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (e: Throwable) {
@@ -932,27 +1116,35 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun readOriginalHd() {
+    fun readOriginalHd(targetSlot: Int = _ui.value.editSlot) {
         val st = _ui.value
-        val slot = st.editSlot
-        val meta = st.metadata[slot] ?: return
+        val slot = targetSlot
+        if (slot !in 1..24) return
+        val meta = st.metadata[slot]
         if (st.operation || !st.connected) return
         val dev = deviceId
         val token = syncGeneration.get()
+        val fromEditor = st.editSlot == slot && st.editSlot > 0
         _ui.update { it.copy(operation = true, hdProgress = 0) }
         viewModelScope.launch {
             val pageValid = {
                 token == syncGeneration.get() && _ui.value.connected &&
-                    _ui.value.deviceOpen && _ui.value.editSlot == slot
+                    _ui.value.galleryOpen && (!fromEditor || _ui.value.editSlot == slot)
             }
             try {
-                val bmp = ble.thumbnail(slot, full = true, expectedCrc = meta.crc) { pct ->
-                    _ui.update { it.copy(hdProgress = pct) }
-                }
+                val bmp = ble.thumbnail(
+                    slot = slot,
+                    full = true,
+                    expectedCrc = meta?.crc.orEmpty(),
+                    progress = { pct -> _ui.update { it.copy(hdProgress = pct) } },
+                    shouldContinue = pageValid
+                )
                 if (token != syncGeneration.get()) { bmp.recycle(); return@launch }
                 putPreview(slot, bmp)
-                galleryCache.save(dev, meta, bmp)
+                if (meta != null) galleryCache.save(dev, meta, bmp)
                 if (pageValid()) note("已更新高清预览")
+            } catch (_: ThumbnailInterruptedException) {
+                return@launch
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
@@ -1388,8 +1580,9 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val title = LocalWorksLogic.workTitle(id, _ui.value.workNames)
+                val isGif = LocalWorksLogic.isGifWork(id, _ui.value.photos)
                 val png = imageProcessor.renderWorkExportPng(id, _ui.value.photos)
-                val ok = imageProcessor.saveToSystemGallery(png, title)
+                val ok = imageProcessor.saveToSystemGallery(png, title, isGif = isGif)
                 note(if (ok) "已保存到系统相册" else "保存失败，请检查存储空间")
             } catch (ce: CancellationException) {
                 throw ce
@@ -1408,8 +1601,9 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val title = LocalWorksLogic.workTitle(id, _ui.value.workNames)
+                val isGif = LocalWorksLogic.isGifWork(id, _ui.value.photos)
                 val png = imageProcessor.renderWorkExportPng(id, _ui.value.photos)
-                val file = imageProcessor.writeSharePng(png, title)
+                val file = imageProcessor.writeSharePng(png, title, isGif = isGif)
                 _shareRequests.trySend(ShareRequest(file = file, title = title))
             } catch (ce: CancellationException) {
                 throw ce
@@ -1455,6 +1649,10 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun chooseSlotAndSend(id: Int) {
         val st = _ui.value
+        if (LocalWorksLogic.isGifWork(id, st.photos)) {
+            note("GIF 蓝牙同步待固件协议接入后支持")
+            return
+        }
         if (st.sending || st.operation) return
         _ui.update { it.copy(operation = true) }
         viewModelScope.launch {
@@ -1561,6 +1759,10 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 val cur = _ui.value
                 if (!cur.selecting || cur.selected.isEmpty() || cur.deviceOpen) return@launch
                 val ids = cur.selected.toList()
+                if (ids.any { LocalWorksLogic.isGifWork(it, cur.photos) }) {
+                    note("所选作品包含 GIF 动图，蓝牙同步待固件协议接入后支持")
+                    return@launch
+                }
                 val plan = BadgeProtocol.planBatchSlots(status, ids)
                 val lines = plan.joinToString("\n") { p ->
                     "${LocalWorksLogic.workTitle(p.workId, cur.workNames)} → 槽位 ${p.slot}${if (p.isFree) "（空闲）" else "（覆盖）"}"
@@ -1675,6 +1877,10 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     /** 打开「万人同频」面板，先让用户确认是否开启统一揭晓，再手动开始 30 秒会话。 */
     fun openCast(id: Int) {
         val st = _ui.value
+        if (LocalWorksLogic.isGifWork(id, st.photos)) {
+            note("万人同频暂不支持 GIF 动图")
+            return
+        }
         if (st.sending || st.operation || st.cropBusy) return
         closeCast()
         _ui.update {
@@ -1820,6 +2026,30 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             var loaded: Bitmap? = null
             try {
+                val stagedGif = imageProcessor.stageGifDraftFromUri(uri)
+                if (stagedGif != null) {
+                    if (gen != cropGeneration.get()) {
+                        runCatching { stagedGif.file.delete() }
+                        return@launch
+                    }
+                    cropOriginalBitmap = null
+                    _ui.update {
+                        it.copy(
+                            cropBitmap = null,
+                            cropGifPath = stagedGif.file.absolutePath,
+                            cropGifSizeBytes = stagedGif.sizeBytes,
+                            cropRatio = 1f,
+                            cropZoom = 1f,
+                            cropShiftX = 0f,
+                            cropShiftY = 0f,
+                            cropRotation = 0f,
+                            frameStyle = BadgeFrameStyle.NONE,
+                            cropName = "",
+                            cropTransformed = false
+                        )
+                    }
+                    return@launch
+                }
                 val bmp = imageProcessor.decodeUriWithExif(uri)
                 loaded = bmp
                 if (gen != cropGeneration.get()) return@launch
@@ -1828,6 +2058,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update {
                     it.copy(
                         cropBitmap = bmp,
+                        cropGifPath = null,
+                        cropGifSizeBytes = 0L,
                         cropRatio = ratio,
                         cropZoom = 1f,
                         cropShiftX = 0f,
@@ -1839,8 +2071,11 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 loaded = null
+                runCatching { imageProcessor.clearCropGifDrafts() }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (e: IllegalArgumentException) {
+                if (gen == cropGeneration.get()) note(e.message ?: "图片加载失败，请重新选图")
             } catch (_: Throwable) {
                 if (gen == cropGeneration.get()) note("图片加载失败，请重新选图")
             } finally {
@@ -1863,6 +2098,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update {
                     it.copy(
                         cropBitmap = bmp,
+                        cropGifPath = null,
+                        cropGifSizeBytes = 0L,
                         cropRatio = ratio,
                         cropZoom = 1f,
                         cropShiftX = 0f,
@@ -1874,6 +2111,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 loaded = null
+                runCatching { imageProcessor.clearCropGifDrafts() }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Throwable) {
@@ -1893,6 +2131,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 cropBitmap = bmp,
+                cropGifPath = null,
+                cropGifSizeBytes = 0L,
                 cropRatio = ratio,
                 cropZoom = 1f,
                 cropShiftX = 0f,
@@ -1904,6 +2144,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 creationMode = 0
             )
         }
+        viewModelScope.launch { runCatching { imageProcessor.clearCropGifDrafts() } }
     }
 
     fun resetCrop() {
@@ -2049,6 +2290,51 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveCroppedWork(sendImmediately: Boolean = false) {
         val st = _ui.value
+        val gifPath = st.cropGifPath
+        if (gifPath != null) {
+            if (st.cropBusy) return
+            _ui.update { it.copy(cropBusy = true) }
+            viewModelScope.launch {
+                try {
+                    val bytes = withContext(Dispatchers.IO) {
+                        val file = File(gifPath)
+                        if (!file.isFile) throw IllegalStateException("GIF 草稿不存在")
+                        val len = file.length()
+                        if (len !in 6L..ImageProcessor.MAX_LOCAL_GIF_BYTES.toLong()) {
+                            throw IllegalStateException("GIF 文件大小异常")
+                        }
+                        val data = file.readBytes()
+                        if (!ImageProcessor.isGifHeader(data)) {
+                            throw IllegalStateException("不是有效的 GIF 文件")
+                        }
+                        data
+                    }
+                    worksRepo.addWorkGif(bytes, st.cropName)
+                    val persisted = worksRepo.stateFlow.first()
+                    _ui.update { cur ->
+                        cur.copy(
+                            photos = persisted.photos,
+                            workNames = persisted.workNames,
+                            favorites = if (favoritePending > 0) cur.favorites else persisted.favorites,
+                            cropName = "",
+                            cropGifPath = null,
+                            cropGifSizeBytes = 0L,
+                            filter = 1
+                        )
+                    }
+                    runCatching { imageProcessor.clearCropGifDrafts() }
+                    goTab(1)
+                    note("GIF 已保存到我的收藏")
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    note("保存失败，请重试")
+                } finally {
+                    _ui.update { it.copy(cropBusy = false) }
+                }
+            }
+            return
+        }
         val src = st.cropBitmap ?: return
         if (st.cropBusy) return
         _ui.update { it.copy(cropBusy = true) }

@@ -40,3 +40,38 @@ internal fun formatGallerySyncSummary(
     val suffix = if (reason.isNotEmpty()) "（$reason）" else ""
     return "已同步 $shown/$total 张，$failed 张未同步$suffix"
 }
+
+internal fun isHdPreviewWidth(width: Int): Boolean = width >= JpegValidator.EDGE
+
+internal fun homeModeLabel(
+    connected: Boolean,
+    hasBoundLastImage: Boolean,
+    homeHdProgress: Int
+): String = when {
+    connected && homeHdProgress >= 0 -> "正在同步高清 ${homeHdProgress.coerceIn(0, 100)}%"
+    connected -> "正在展示"
+    hasBoundLastImage -> "上次同步"
+    else -> "手机预览 · 左右滑动切图"
+}
+
+internal fun formatUploadSpeedResult(bytes: Int, elapsedMs: Long): String {
+    val kb = bytes / 1024.0
+    val sec = elapsedMs.coerceAtLeast(1L) / 1000.0
+    val speed = kb / sec
+    return "发图实测 ${"%.1f".format(Locale.ROOT, kb)} KB · ${"%.1f".format(Locale.ROOT, sec)} 秒 · ${"%.1f".format(Locale.ROOT, speed)} KB/s（不写入槽位）"
+}
+
+internal fun formatReadSpeedResult(
+    slot: Int,
+    bytes: Int,
+    elapsedMs: Long,
+    packets: Int,
+    maxPayloadBytes: Int,
+    modeLabel: String = ""
+): String {
+    val kb = bytes / 1024.0
+    val sec = elapsedMs.coerceAtLeast(1L) / 1000.0
+    val speed = kb / sec
+    val modeSuffix = if (modeLabel.isNotEmpty()) " · $modeLabel" else ""
+    return "回读实测 ${"%.1f".format(Locale.ROOT, kb)} KB · ${"%.1f".format(Locale.ROOT, sec)} 秒 · ${"%.1f".format(Locale.ROOT, speed)} KB/s（槽位 $slot · $packets 包 · $maxPayloadBytes B/包$modeSuffix）"
+}

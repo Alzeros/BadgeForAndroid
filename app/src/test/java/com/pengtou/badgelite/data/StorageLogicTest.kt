@@ -673,4 +673,90 @@ class StorageLogicTest {
         assertEquals("badge_work", ImageProcessor.sanitizeExportFilename("   /\\:*?   "))
         assertEquals("a".repeat(40), ImageProcessor.sanitizeExportFilename("a".repeat(60)))
     }
+
+    @Test
+    fun localWorksLogicValidatesGifFilenamesAndHelpers() {
+        val base = LocalWorksLogic.THEME_TITLES.size
+        assertTrue(LocalWorksLogic.isValidWorkFilename("art_1700000000123.gif"))
+        assertTrue(LocalWorksLogic.isGifWorkFilename("art_1700000000123.gif"))
+        assertFalse(LocalWorksLogic.isGifWorkFilename("art_1700000000123.png"))
+        assertFalse(LocalWorksLogic.isValidWorkFilename("art_1.jpg"))
+        assertFalse(LocalWorksLogic.isValidWorkFilename("art_.gif"))
+        assertFalse(LocalWorksLogic.isValidWorkFilename("../art_1.gif"))
+        assertFalse(LocalWorksLogic.isValidWorkFilename("sub/art_1.gif"))
+        assertFalse(LocalWorksLogic.isGifWorkFilename(null))
+
+        val photos = listOf("art_100.png", "art_200.gif", "", "art_300.jpg")
+        assertEquals("art_100.png", LocalWorksLogic.workFilenameOf(base, photos))
+        assertEquals("art_200.gif", LocalWorksLogic.workFilenameOf(base + 1, photos))
+        assertNull(LocalWorksLogic.workFilenameOf(base + 2, photos))
+        assertNull(LocalWorksLogic.workFilenameOf(base + 3, photos))
+        assertNull(LocalWorksLogic.workFilenameOf(0, photos))
+        assertFalse(LocalWorksLogic.isGifWork(base, photos))
+        assertTrue(LocalWorksLogic.isGifWork(base + 1, photos))
+        assertFalse(LocalWorksLogic.isGifWork(base + 2, photos))
+        assertFalse(LocalWorksLogic.isGifWork(0, photos))
+
+        val previewIds = LocalWorksLogic.previewableIds(photos)
+        assertTrue(base in previewIds)
+        assertTrue((base + 1) in previewIds)
+        assertFalse((base + 2) in previewIds)
+        assertFalse((base + 3) in previewIds)
+    }
+
+    @Test
+    fun imageProcessorDetectsGifHeadersStrictly() {
+        assertTrue(ImageProcessor.isGifHeader("GIF87a\u0000".toByteArray(Charsets.US_ASCII)))
+        assertTrue(ImageProcessor.isGifHeader("GIF89a".toByteArray(Charsets.US_ASCII)))
+        assertFalse(ImageProcessor.isGifHeader("GIF89".toByteArray(Charsets.US_ASCII)))
+        assertFalse(ImageProcessor.isGifHeader("GIF88a".toByteArray(Charsets.US_ASCII)))
+        assertFalse(ImageProcessor.isGifHeader("GIF89b".toByteArray(Charsets.US_ASCII)))
+        assertFalse(ImageProcessor.isGifHeader(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A)))
+        assertFalse(ImageProcessor.isGifHeader(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0)))
+        assertFalse(ImageProcessor.isGifHeader("GIF89a".toByteArray(Charsets.US_ASCII), length = 5))
+    }
+
+    @Test
+    fun localWorksRepositoryPersistsCountsAndDeletesGifWorks() = runTest {
+        val prefsDir = tmp.newFolder("prefs_gif")
+        val filesDir = tmp.newFolder("files_gif")
+        val cacheDir = tmp.newFolder("cache_gif")
+        val updatesDir = tmp.newFolder("updates_gif")
+        val dataStore = PreferenceDataStoreFactory.create(
+            scope = backgroundScope,
+            produceFile = { File(prefsDir, "badge_prefs_gif.preferences_pb") }
+        )
+        val repo = LocalWorksRepository(dataStore, filesDir)
+        val gifBytes = "GIF89a".toByteArray(Charsets.US_ASCII) + ByteArray(10) { it.toByte() }
+        val pngBytes = byteArrayOf(1, 2, 3, 4)
+
+        val pngId = repo.addWorkPng(pngBytes, "静态图")
+        val gifId = repo.addWorkGif(gifBytes, "测试动图")
+        assertEquals(LocalWorksLogic.THEME_TITLES.size, pngId)
+        assertEquals(pngId + 1, gifId)
+
+        val saved = repo.stateFlow.first()
+        assertEquals(listOf(gifId, pngId), saved.favorites)
+        assertTrue(saved.photos[0].endsWith(".png"))
+        assertTrue(saved.photos[1].endsWith(".gif"))
+        assertTrue(LocalWorksLogic.isGifWork(gifId, saved.photos))
+        assertEquals("测试动图", LocalWorksLogic.workTitle(gifId, saved.workNames))
+
+        val gifFile = repo.workFile(saved.photos[1])
+        assertNotNull(gifFile)
+        assertTrue(gifFile!!.isFile)
+        assertArrayEquals(gifBytes, gifFile.readBytes())
+
+        val stats = repo.computeStorageStats(GalleryCache(cacheDir), updatesDir)
+        assertEquals(2, stats.workCount)
+        assertEquals((pngBytes.size + gifBytes.size).toLong(), stats.worksBytes)
+
+        assertTrue(repo.deleteWork(gifId))
+        val afterDelete = repo.stateFlow.first()
+        assertEquals("", afterDelete.photos[1])
+        assertEquals("", afterDelete.workNames[1])
+        assertEquals(listOf(pngId), afterDelete.favorites)
+        assertFalse(gifFile.exists())
+        assertEquals(saved.photos[0], afterDelete.photos[0])
+    }
 }

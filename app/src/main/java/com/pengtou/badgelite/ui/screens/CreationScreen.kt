@@ -74,12 +74,16 @@ import com.pengtou.badgelite.protocol.AiProtocol
 import com.pengtou.badgelite.protocol.AiWatermarkMode
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
+import com.pengtou.badgelite.ui.formatStorageSize
 import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.BadgeSlider
 import com.pengtou.badgelite.ui.theme.BadgeTextField
+import com.pengtou.badgelite.ui.theme.GifBadgePill
+import com.pengtou.badgelite.ui.theme.GifCircleImage
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SegmentedControl
 import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
+import java.io.File
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -97,8 +101,60 @@ fun ColumnScope.CreationScreen(
     )
 
     if (state.creationMode == 0) {
+        val gifPath = state.cropGifPath
         val bmp = state.cropBitmap
-        if (bmp != null) {
+        if (gifPath != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.78f)
+                    .aspectRatio(1f)
+            ) {
+                GifCircleImage(
+                    file = File(gifPath),
+                    maxEdgePx = 466,
+                    modifier = Modifier.fillMaxSize()
+                )
+                GifBadgePill(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                )
+            }
+            Text(
+                text = "GIF 动图 · ${formatStorageSize(state.cropGifSizeBytes)}",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = BadgeColors.TextPrimary
+            )
+            Text(
+                text = "将按原图居中圆形预览保存，暂不支持裁剪与边框",
+                fontSize = 13.sp,
+                color = BadgeColors.Muted
+            )
+            BadgeTextField(
+                value = state.cropName,
+                onValueChange = { vm.updateCropName(it) },
+                placeholder = "作品名称（选填，留空自动命名）",
+                enabled = !state.cropBusy
+            )
+            PrimaryActionButton(
+                label = if (state.cropBusy) "保存中…" else "保存 GIF 到收藏",
+                enabled = !state.cropBusy
+            ) {
+                vm.saveCroppedWork(sendImmediately = false)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                TextButton(enabled = !state.cropBusy, onClick = onPickPhoto) {
+                    Text("重选相册", color = BadgeColors.Muted)
+                }
+                TextButton(enabled = !state.cropBusy, onClick = onTakePhoto) {
+                    Text("重新拍照", color = BadgeColors.Muted)
+                }
+            }
+        } else if (bmp != null) {
             val latestState by rememberUpdatedState(state)
             var frameWidthPx by remember { mutableFloatStateOf(0f) }
             // 拖拽与双指缩放过程中的瞬时值保存在本地快照中，手势全部抬起时一次性同步给 ViewModel。

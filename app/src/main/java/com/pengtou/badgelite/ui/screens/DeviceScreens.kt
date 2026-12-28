@@ -5,6 +5,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,6 +16,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,6 +27,8 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -34,7 +39,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -42,6 +50,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -49,16 +59,20 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.pengtou.badgelite.R
 import com.pengtou.badgelite.protocol.BadgeProtocol
 import com.pengtou.badgelite.ui.BadgeUiState
 import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.intervalLabel
+import com.pengtou.badgelite.ui.isHdPreviewWidth
 import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.BadgeSlider
 import com.pengtou.badgelite.ui.theme.BadgeTextField
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SettingRow
+import com.pengtou.badgelite.ui.theme.SettingTile
 import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 import kotlin.math.roundToInt
 
@@ -97,7 +111,23 @@ fun ColumnScope.DevicePageScreen(
         val bat = state.status?.battery ?: -1
         val batText = if (bat < 0) "读取状态" else "$bat%" + if (state.status?.charging == true) " · 充电中" else ""
         SettingRow(state.selectedName.ifEmpty { "吧唧" }, batText, enabled = !busy) { vm.control("") }
-        SettingRow("蓝牙测速", if (state.testing) "${state.sentPercent}%" else "不覆盖图片", enabled = !busy) { vm.testSpeed() }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            SettingTile(
+                label = "发图测速",
+                value = if (state.testing && !state.testingRead) "${state.sentPercent}%" else "手机 → 吧唧",
+                enabled = !busy,
+                modifier = Modifier.weight(1f)
+            ) { vm.testSpeed() }
+            SettingTile(
+                label = "回读测速",
+                value = if (state.testing && state.testingRead) "${state.sentPercent}%" else "吧唧 → 手机",
+                enabled = !busy,
+                modifier = Modifier.weight(1f)
+            ) { vm.testReadSpeed() }
+        }
         if (state.bound.isNotEmpty()) {
             SettingRow("设备网络", "加密连接", enabled = !busy) { vm.openNetworkPage() }
         }
@@ -199,17 +229,36 @@ fun ColumnScope.DeviceGalleryEditScreen(state: BadgeUiState, vm: BadgeViewModel)
     val slot = state.editSlot
     if (slot <= 0) return
     val preview = state.previews[slot]
+    var lightboxOpen by rememberSaveable(slot) { mutableStateOf(false) }
     if (preview != null) {
-        Image(
-            bitmap = preview.asImageBitmap(),
-            contentDescription = null,
-            contentScale = ContentScale.Crop,
-            modifier = Modifier.size(158.dp).clip(CircleShape)
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Image(
+                bitmap = preview.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .size(158.dp)
+                    .clip(CircleShape)
+                    .clickable { lightboxOpen = true }
+            )
+            Text("点击图片查看大图", color = BadgeColors.Muted, fontSize = 12.sp)
+        }
+    }
+    if (lightboxOpen) {
+        DeviceImageLightbox(
+            initialSlot = slot,
+            state = state,
+            vm = vm,
+            onDismiss = { lightboxOpen = false },
+            onManage = null
         )
     }
     if (state.hdProgress >= 0) {
         Text("读取高清图 ${state.hdProgress}%", color = BadgeColors.Muted)
-    } else if ((preview?.width ?: 0) < 466) {
+    } else if (!isHdPreviewWidth(preview?.width ?: 0)) {
         Button(
             onClick = { vm.readOriginalHd() },
             enabled = !state.operation,
@@ -262,6 +311,7 @@ fun DeviceGalleryGridScreen(
 ) {
     val slots = vm.deviceItems()
     val freeCount = ((state.status?.available?.size ?: 0) - slots.size).coerceAtLeast(0)
+    var lightboxSlot by rememberSaveable { mutableIntStateOf(0) }
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
         state = gridState,
@@ -281,12 +331,23 @@ fun DeviceGalleryGridScreen(
         if (state.status?.thumbnail == true && state.connected) {
             item(key = "sync", span = { GridItemSpan(maxLineSpan) }) {
                 CenteredRow {
-                    Button(
-                        onClick = { vm.syncPictures() },
-                        enabled = !state.operation,
-                        border = secondaryButtonBorder(),
-                        colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.SecondarySurface, contentColor = BadgeColors.Pink)
-                    ) { Text("刷新预览") }
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { vm.syncPictures() },
+                            enabled = !state.operation,
+                            border = secondaryButtonBorder(),
+                            colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.SecondarySurface, contentColor = BadgeColors.Pink)
+                        ) { Text("刷新预览") }
+                        if (state.status?.qr == true || state.status?.thumbBurst == true) {
+                            val hasLowRes = slots.any { !isHdPreviewWidth(state.previews[it]?.width ?: 0) }
+                            Button(
+                                onClick = { vm.syncPictures(hd = true) },
+                                enabled = !state.operation && hasLowRes,
+                                border = secondaryButtonBorder(),
+                                colors = ButtonDefaults.buttonColors(containerColor = BadgeColors.SecondarySurface, contentColor = BadgeColors.Pink)
+                            ) { Text(if (hasLowRes) "同步高清" else "已是高清") }
+                        }
+                    }
                 }
             }
             if (state.syncMessage.isNotEmpty()) {
@@ -306,9 +367,22 @@ fun DeviceGalleryGridScreen(
                 slotTitle = BadgeProtocol.slotStateLabel(state.status, slot),
                 replacing = state.replacing,
                 detail = state.detail,
-                operation = state.operation
+                operation = state.operation,
+                onOpenPreview = { lightboxSlot = slot }
             )
         }
+    }
+    if (lightboxSlot > 0) {
+        DeviceImageLightbox(
+            initialSlot = lightboxSlot,
+            state = state,
+            vm = vm,
+            onDismiss = { lightboxSlot = 0 },
+            onManage = if (state.replacing) null else { selectedSlot ->
+                lightboxSlot = 0
+                vm.openSlotEdit(selectedSlot)
+            }
+        )
     }
 }
 
@@ -328,7 +402,8 @@ private fun DeviceSlotCard(
     slotTitle: String,
     replacing: Boolean,
     detail: Int,
-    operation: Boolean
+    operation: Boolean,
+    onOpenPreview: () -> Unit
 ) {
     val cardShape = RoundedCornerShape(18.dp)
     Column(
@@ -341,18 +416,20 @@ private fun DeviceSlotCard(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        val previewClick = Modifier.clickable { onOpenPreview() }
         if (preview != null) {
             Image(
                 bitmap = preview.asImageBitmap(),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier.size(98.dp).clip(CircleShape)
+                modifier = Modifier.size(98.dp).clip(CircleShape).then(previewClick)
             )
         } else {
             Image(
                 painter = painterResource(R.drawable.ic_device),
                 contentDescription = null,
-                modifier = Modifier.size(98.dp).alpha(if (BadgeColors.IsDark) 0.45f else 0.72f)
+                modifier = Modifier.size(98.dp).clip(CircleShape).then(previewClick)
+                    .alpha(if (BadgeColors.IsDark) 0.45f else 0.72f)
             )
         }
         Text(
@@ -395,6 +472,247 @@ private fun DeviceSlotCard(
                         fontSize = 13.sp,
                         maxLines = 1,
                         softWrap = false
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeviceImageLightbox(
+    initialSlot: Int,
+    state: BadgeUiState,
+    vm: BadgeViewModel,
+    onDismiss: () -> Unit,
+    onManage: ((Int) -> Unit)?
+) {
+    val slots = vm.deviceItems()
+    if (slots.isEmpty()) {
+        LaunchedEffect(Unit) { onDismiss() }
+        return
+    }
+    val initialIndex = slots.indexOf(initialSlot).coerceAtLeast(0)
+    val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { slots.size })
+    val currentSlot = slots.getOrElse(pagerState.currentPage) { slots.first() }
+    val currentPreview = state.previews[currentSlot]
+    val currentLabel = BadgeProtocol.slotStateLabel(state.status, currentSlot)
+    var circleMask by rememberSaveable { mutableStateOf(true) }
+    val resText = when {
+        currentPreview == null -> "未同步预览"
+        isHdPreviewWidth(currentPreview.width) -> "${currentPreview.width}×${currentPreview.height}"
+        else -> "${currentPreview.width}×${currentPreview.height} 缩略图"
+    }
+    val maskShape = if (circleMask) CircleShape else RoundedCornerShape(16.dp)
+    val bgInteraction = remember { MutableInteractionSource() }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f))
+                .clickable(
+                    interactionSource = bgInteraction,
+                    indication = null,
+                    onClick = onDismiss
+                )
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp, vertical = 24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = vm.titleForSlot(currentSlot),
+                            color = Color.White,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${pagerState.currentPage + 1} / ${slots.size} · $resText",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(
+                        onClick = { circleMask = !circleMask },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = if (circleMask) "方形" else "圆形",
+                            color = Color.White.copy(alpha = 0.9f),
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                    TextButton(
+                        onClick = onDismiss,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = "关闭",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
+
+                HorizontalPager(
+                    state = pagerState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) { page ->
+                    val slot = slots[page]
+                    val bmp = state.previews[slot]
+                    var zoomed by remember(page) { mutableStateOf(false) }
+                    LaunchedEffect(pagerState.currentPage) {
+                        if (pagerState.currentPage != page) zoomed = false
+                    }
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.90f)
+                                .aspectRatio(1f)
+                                .clip(maskShape)
+                                .border(1.dp, Color.White.copy(alpha = 0.22f), maskShape)
+                                .background(Color.White.copy(alpha = 0.06f))
+                                .pointerInput(page) {
+                                    detectTapGestures(
+                                        onTap = {},
+                                        onDoubleTap = { zoomed = !zoomed }
+                                    )
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val scale = if (zoomed) 1.8f else 1f
+                                            scaleX = scale
+                                            scaleY = scale
+                                        }
+                                )
+                            } else {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Image(
+                                        painter = painterResource(R.drawable.ic_device),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(72.dp).alpha(0.55f)
+                                    )
+                                    Text(
+                                        text = "暂未同步预览图",
+                                        color = Color.White.copy(alpha = 0.65f),
+                                        fontSize = 13.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (state.replacing) {
+                            Button(
+                                onClick = {
+                                    onDismiss()
+                                    vm.confirmSendToSlot(state.detail, currentSlot)
+                                },
+                                enabled = !state.operation,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = BadgeColors.PrimaryBtn,
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Text("替换此槽位", maxLines = 1, softWrap = false)
+                            }
+                        } else {
+                            Button(
+                                onClick = { vm.control("S$currentSlot") },
+                                enabled = !state.operation && state.connected,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = BadgeColors.PrimaryBtn,
+                                    contentColor = Color.White
+                                )
+                            ) {
+                                Text(
+                                    text = if (currentLabel == "展示中") "展示中" else "展示",
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                            if (state.hdProgress >= 0) {
+                                Text(
+                                    text = "读取高清 ${state.hdProgress}%",
+                                    color = Color.White.copy(alpha = 0.85f),
+                                    fontSize = 13.sp
+                                )
+                            } else if ((state.status?.qr == true || state.status?.thumbBurst == true) && !isHdPreviewWidth(currentPreview?.width ?: 0)) {
+                                Button(
+                                    onClick = { vm.readOriginalHd(currentSlot) },
+                                    enabled = !state.operation && state.connected,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color.White.copy(alpha = 0.16f),
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Text("读取高清", maxLines = 1, softWrap = false)
+                                }
+                            }
+                            if (onManage != null) {
+                                Button(
+                                    onClick = { onManage(currentSlot) },
+                                    enabled = !state.operation,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color.White.copy(alpha = 0.16f),
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Text("管理", maxLines = 1, softWrap = false)
+                                }
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (slots.size > 1) "左右滑动切换 · 双击放大" else "双击放大",
+                        color = Color.White.copy(alpha = 0.6f),
+                        fontSize = 12.sp
                     )
                 }
             }

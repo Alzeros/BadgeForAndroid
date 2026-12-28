@@ -30,6 +30,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -48,6 +49,11 @@ data class CropBounds(
     val top: Float,
     val right: Float,
     val bottom: Float
+)
+
+data class StagedGifDraft(
+    val file: File,
+    val sizeBytes: Long
 )
 
 /**
@@ -406,13 +412,97 @@ class ImageProcessor(context: Context) {
         }
     }
 
-    /** 保存 PNG 到系统相册（Pictures/BadgeForAndroid）。 */
-    suspend fun saveToSystemGallery(pngBytes: ByteArray, displayName: String): Boolean = withContext(Dispatchers.IO) {
+    /** 若所选 URI 是 GIF 动图，则流式暂存到 cacheDir/crop_draft 并校验首帧；非 GIF 返回 null。 */
+    suspend fun stageGifDraftFromUri(uri: Uri): StagedGifDraft? = withContext(Dispatchers.IO) {
+        val stream = appContext.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("无法读取所选图片")
+        var outFile: File? = null
+        var completed = false
+        try {
+            stream.use { input ->
+                val header = ByteArray(6)
+                var headRead = 0
+                while (headRead < header.size) {
+                    val n = input.read(header, headRead, header.size - headRead)
+                    if (n <= 0) break
+                    headRead += n
+                }
+                if (!isGifHeader(header, headRead)) return@withContext null
+
+                val draftDir = File(appContext.cacheDir, "crop_draft").apply { mkdirs() }
+                val target = File(
+                    draftDir,
+                    "draft_${System.currentTimeMillis()}_${draftSeq.incrementAndGet()}.gif"
+                )
+                outFile = target
+                var totalBytes = 0L
+                val buffer = ByteArray(16 * 1024)
+                target.outputStream().use { out ->
+                    out.write(header, 0, headRead)
+                    totalBytes += headRead.toLong()
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        totalBytes += read.toLong()
+                        if (totalBytes > MAX_LOCAL_GIF_BYTES.toLong()) {
+                            throw IllegalArgumentException("GIF 文件超过 10 MB 上限，请选择更小的动图")
+                        }
+                        out.write(buffer, 0, read)
+                    }
+                    out.flush()
+                }
+
+                currentCoroutineContext().ensureActive()
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(target.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                    throw IllegalStateException("GIF 无法解析，请重新选图")
+                }
+                val checkOpts = BitmapFactory.Options().apply {
+                    inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, 256)
+                }
+                val probe = BitmapFactory.decodeFile(target.absolutePath, checkOpts)
+                    ?: throw IllegalStateException("GIF 无法解析，请重新选图")
+                if (!probe.isRecycled) probe.recycle()
+
+                draftDir.listFiles()?.forEach { old ->
+                    if (old.isFile && old.absolutePath != target.absolutePath) {
+                        runCatching { old.delete() }
+                    }
+                }
+                completed = true
+                StagedGifDraft(file = target, sizeBytes = totalBytes)
+            }
+        } finally {
+            if (!completed) {
+                outFile?.let { runCatching { it.delete() } }
+            }
+        }
+    }
+
+    /** 清理创作页暂存的 GIF 草稿文件。 */
+    suspend fun clearCropGifDrafts() = withContext(Dispatchers.IO) {
+        val draftDir = File(appContext.cacheDir, "crop_draft")
+        if (!draftDir.isDirectory) return@withContext
+        draftDir.listFiles()?.forEach { file ->
+            if (file.isFile) runCatching { file.delete() }
+        }
+    }
+
+    /** 保存 PNG 或 GIF 到系统相册（Pictures/BadgeForAndroid）。 */
+    suspend fun saveToSystemGallery(
+        pngBytes: ByteArray,
+        displayName: String,
+        isGif: Boolean = false
+    ): Boolean = withContext(Dispatchers.IO) {
         val safeName = sanitizeExportFilename(displayName)
+        val ext = if (isGif) "gif" else "png"
+        val mime = if (isGif) "image/gif" else "image/png"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, "$safeName.png")
-                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.DISPLAY_NAME, "$safeName.$ext")
+                put(MediaStore.Images.Media.MIME_TYPE, mime)
                 put(
                     MediaStore.Images.Media.RELATIVE_PATH,
                     "${Environment.DIRECTORY_PICTURES}/BadgeForAndroid"
@@ -443,7 +533,7 @@ class ImageProcessor(context: Context) {
             val dir = appContext.getExternalFilesDir(Environment.DIRECTORY_PICTURES)
                 ?: return@withContext false
             val targetDir = File(dir, "BadgeForAndroid").apply { mkdirs() }
-            val target = File(targetDir, "${safeName}_${System.currentTimeMillis()}.png")
+            val target = File(targetDir, "${safeName}_${System.currentTimeMillis()}.$ext")
             runCatching {
                 target.writeBytes(pngBytes)
                 true
@@ -451,14 +541,19 @@ class ImageProcessor(context: Context) {
         }
     }
 
-    /** 将导出 PNG 写入 cacheDir/share 供系统分享使用，并清理历史分享缓存。 */
-    suspend fun writeSharePng(pngBytes: ByteArray, displayName: String): File = withContext(Dispatchers.IO) {
+    /** 将导出 PNG/GIF 写入 cacheDir/share 供系统分享使用，并清理历史分享缓存。 */
+    suspend fun writeSharePng(
+        pngBytes: ByteArray,
+        displayName: String,
+        isGif: Boolean = false
+    ): File = withContext(Dispatchers.IO) {
         val shareDir = File(appContext.cacheDir, "share").apply { mkdirs() }
         shareDir.listFiles()?.forEach { old ->
             if (old.isFile) runCatching { old.delete() }
         }
         val safeName = sanitizeExportFilename(displayName)
-        val outFile = File(shareDir, "$safeName.png")
+        val ext = if (isGif) "gif" else "png"
+        val outFile = File(shareDir, "$safeName.$ext")
         outFile.writeBytes(pngBytes)
         outFile
     }
@@ -482,9 +577,20 @@ class ImageProcessor(context: Context) {
 
     companion object {
         const val WHITE_RING_RATIO = 0.06f
+        const val MAX_LOCAL_GIF_BYTES = 10 * 1024 * 1024
         private const val MAX_DECODE_SIDE = 2048
         private const val DEFAULT_JPEG_LIMIT_BYTES = 256 * 1024
         private val JPEG_QUALITIES = intArrayOf(85, 78, 68, 55, 42, 30)
+        private val draftSeq = AtomicLong(0L)
+
+        fun isGifHeader(bytes: ByteArray, length: Int = bytes.size): Boolean =
+            length >= 6 &&
+                bytes[0] == 'G'.code.toByte() &&
+                bytes[1] == 'I'.code.toByte() &&
+                bytes[2] == 'F'.code.toByte() &&
+                bytes[3] == '8'.code.toByte() &&
+                (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
+                bytes[5] == 'a'.code.toByte()
 
         val THEME_DRAWABLES: List<Int> = listOf(
             R.drawable.gojo_00,

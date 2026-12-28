@@ -665,7 +665,8 @@ fun BadgeTextField(
 fun WorkCircleImage(
     id: Int,
     photos: List<String>,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    maxGifEdgePx: Int = 466
 ) {
     if (id in ImageProcessor.THEME_DRAWABLES.indices) {
         Image(
@@ -681,6 +682,14 @@ fun WorkCircleImage(
     val context = LocalContext.current
     val filename = photos.getOrNull(id - ImageProcessor.THEME_DRAWABLES.size)
     val filesDir = context.filesDir
+    if (LocalWorksLogic.isGifWorkFilename(filename)) {
+        GifCircleImage(
+            file = File(filesDir, filename!!),
+            maxEdgePx = maxGifEdgePx,
+            modifier = modifier
+        )
+        return
+    }
     val loaded by produceState<LoadedWorkBitmap>(
         initialValue = LoadedWorkBitmap(id, filename, filename?.let { WorkBitmapCache.get(it) }),
         key1 = id,

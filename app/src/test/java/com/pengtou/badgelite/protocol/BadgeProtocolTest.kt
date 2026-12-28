@@ -27,6 +27,16 @@ class BadgeProtocolTest {
         assertEquals(2, v2.version)
         assertEquals("1,3,5", v2.occupied)
         assertEquals(listOf(1, 2, 3, 4, 5, 6, 7, 8), v2.available)
+        assertFalse(v2.thumbBurst)
+
+        val burst = BadgeProtocol.parseStatus("ST v=2 used=000001 avail=000007 auth=1 thumb=1 qr=1 tb=1")
+        assertTrue(burst.thumbBurst)
+        assertEquals("T13,0,16", BadgeProtocol.buildThumbBurstCommand(13, 0))
+        assertEquals("T1,238,32", BadgeProtocol.buildThumbBurstCommand(1, 238, 32))
+        assertThrows(IllegalArgumentException::class.java) { BadgeProtocol.buildThumbBurstCommand(0, 0, 16) }
+        assertThrows(IllegalArgumentException::class.java) { BadgeProtocol.buildThumbBurstCommand(1, -1, 16) }
+        assertThrows(IllegalArgumentException::class.java) { BadgeProtocol.buildThumbBurstCommand(1, 0, 0) }
+        assertThrows(IllegalArgumentException::class.java) { BadgeProtocol.buildThumbBurstCommand(1, 0, 33) }
 
         val v2Empty = BadgeProtocol.parseStatus("ST v=2 used=000000 avail=000007 auth=1")
         assertEquals("-", v2Empty.occupied)

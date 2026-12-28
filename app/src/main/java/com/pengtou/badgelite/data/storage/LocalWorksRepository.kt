@@ -152,10 +152,21 @@ object LocalWorksLogic {
         return MigratedThemeRefs(shift(chosen), favorites.map(::shift))
     }
 
-    private val WORK_FILENAME_REGEX = Regex("^art_[0-9]+\\.png$")
+    private val WORK_FILENAME_REGEX = Regex("^art_[0-9]+\\.(png|gif)$")
 
     fun isValidWorkFilename(name: String?): Boolean =
         name != null && WORK_FILENAME_REGEX.matches(name)
+
+    fun isGifWorkFilename(name: String?): Boolean =
+        isValidWorkFilename(name) && name!!.endsWith(".gif")
+
+    fun workFilenameOf(id: Int, photos: List<String>): String? {
+        if (id < THEME_TITLES.size) return null
+        return photos.getOrNull(id - THEME_TITLES.size)?.takeIf { isValidWorkFilename(it) }
+    }
+
+    fun isGifWork(id: Int, photos: List<String>): Boolean =
+        isGifWorkFilename(workFilenameOf(id, photos))
 
     fun workTitle(id: Int, workNames: List<String>): String {
         if (id in THEME_TITLES.indices) return THEME_TITLES[id]
@@ -342,19 +353,26 @@ class LocalWorksRepository internal constructor(
         return File(filesDir, filename)
     }
 
-    suspend fun addWorkPng(pngBytes: ByteArray, customName: String = ""): Int = workMutex.withLock {
-        require(pngBytes.isNotEmpty()) { "PNG data must not be empty" }
+    suspend fun addWorkPng(pngBytes: ByteArray, customName: String = ""): Int =
+        addWorkBytes(pngBytes, "png", customName)
+
+    suspend fun addWorkGif(gifBytes: ByteArray, customName: String = ""): Int =
+        addWorkBytes(gifBytes, "gif", customName)
+
+    private suspend fun addWorkBytes(bytes: ByteArray, ext: String, customName: String = ""): Int = workMutex.withLock {
+        require(ext == "png" || ext == "gif") { "Unsupported work format: $ext" }
+        require(bytes.isNotEmpty()) { "${ext.uppercase()} data must not be empty" }
         val trimmedName = customName.trim().take(24)
         val filename = withContext(Dispatchers.IO) {
             if (!filesDir.exists() && !filesDir.mkdirs()) {
                 throw IOException("Cannot create filesDir")
             }
             var ts = System.currentTimeMillis()
-            var name = "art_$ts.png"
+            var name = "art_$ts.$ext"
             var target = File(filesDir, name)
             while (target.exists()) {
                 ts++
-                name = "art_$ts.png"
+                name = "art_$ts.$ext"
                 target = File(filesDir, name)
             }
             val tmpFile = File(filesDir, "$name.${System.nanoTime()}_${tempSeq.incrementAndGet()}.tmp")
@@ -366,7 +384,7 @@ class LocalWorksRepository internal constructor(
                     StandardOpenOption.WRITE
                 ).use { channel ->
                     temp = tmpFile
-                    val buffer = ByteBuffer.wrap(pngBytes)
+                    val buffer = ByteBuffer.wrap(bytes)
                     while (buffer.hasRemaining()) {
                         channel.write(buffer)
                     }

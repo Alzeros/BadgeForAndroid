@@ -76,4 +76,53 @@ class UiFormatTest {
         assertEquals(false, s.contains('\n'))
         assertEquals(true, s.startsWith("已同步 1/3 张，2 张未同步（第一行 第二行"))
     }
+
+    @Test
+    fun hdPreviewWidthMatchesBadgeEdge() {
+        assertEquals(false, isHdPreviewWidth(0))
+        assertEquals(false, isHdPreviewWidth(48))
+        assertEquals(false, isHdPreviewWidth(465))
+        assertEquals(true, isHdPreviewWidth(466))
+        assertEquals(true, isHdPreviewWidth(512))
+    }
+
+    @Test
+    fun homeModeLabelCoversProgressAndConnectionStates() {
+        assertEquals("手机预览 · 左右滑动切图", homeModeLabel(false, false, -1))
+        assertEquals("上次同步", homeModeLabel(false, true, 50))
+        assertEquals("正在展示", homeModeLabel(true, true, -1))
+        assertEquals("正在同步高清 0%", homeModeLabel(true, false, 0))
+        assertEquals("正在同步高清 42%", homeModeLabel(true, false, 42))
+        assertEquals("正在同步高清 100%", homeModeLabel(true, false, 150))
+    }
+
+    @Test
+    fun speedResultFormatsUploadAndReadWithRootLocaleAndZeroGuard() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals(
+                "发图实测 32.0 KB · 2.0 秒 · 16.0 KB/s（不写入槽位）",
+                formatUploadSpeedResult(32 * 1024, 2000L)
+            )
+            assertEquals(
+                "回读实测 32.0 KB · 4.0 秒 · 8.0 KB/s（槽位 2 · 310 包 · 106 B/包）",
+                formatReadSpeedResult(2, 32 * 1024, 4000L, 310, 106)
+            )
+            assertEquals(
+                "回读实测 55.4 KB · 2.0 秒 · 27.7 KB/s（槽位 13 · 239 包 · 238 B/包 · 流式）",
+                formatReadSpeedResult(13, (55.4 * 1024).toInt(), 2000L, 239, 238, "流式")
+            )
+            assertEquals(
+                "回读实测 55.4 KB · 10.0 秒 · 5.5 KB/s（槽位 13 · 239 包 · 238 B/包 · 直读）",
+                formatReadSpeedResult(13, (55.4 * 1024).toInt(), 10000L, 239, 238, "直读")
+            )
+            // 0ms 不出现 Infinity/NaN，且下限为 1ms
+            assertEquals(false, formatUploadSpeedResult(1024, 0L).contains("Infinity"))
+            assertEquals(false, formatReadSpeedResult(1, 1024, 0L, 10, 106).contains("Infinity"))
+            assertEquals(false, formatReadSpeedResult(1, 1024, -5L, 10, 106).contains("NaN"))
+        } finally {
+            Locale.setDefault(previous)
+        }
+    }
 }
