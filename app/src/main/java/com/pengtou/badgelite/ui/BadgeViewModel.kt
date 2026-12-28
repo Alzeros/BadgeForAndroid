@@ -94,6 +94,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile private var deviceId: String = ""
     @Volatile private var lastDevice: String = ""
     @Volatile private var loadedSlot: Int = -1
+    private var homeThumbFailKey: String? = null
+    private var homeThumbFailAtMs: Long = 0L
     private val syncGeneration = AtomicInteger(0)
     private val networkGeneration = AtomicInteger(0)
     private val cropGeneration = AtomicInteger(0)
@@ -146,6 +148,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         syncGeneration.incrementAndGet()
                         networkGeneration.incrementAndGet()
                         loadedSlot = -1
+                        homeThumbFailKey = null
                         _ui.update { st ->
                             st.copy(
                                 connected = false,
@@ -388,44 +391,127 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun pollHome() {
         val st = _ui.value
-        if (polling || st.tab != 0 || st.deviceOpen || !st.connected || st.sending || st.operation || ble.isBusy()) return
+        if (polling || st.tab != 0 || st.deviceOpen || st.galleryOpen || !st.connected || st.sending || st.operation || ble.isBusy()) return
         polling = true
         val gen = syncGeneration.get()
         val dev = deviceId
         try {
             val status = ble.refresh()
             if (!homePollValid(gen, dev)) return
-            val cur = _ui.value
-            if (cur.order.isEmpty() && status.occupied != "-") {
+            if (_ui.value.order.isEmpty() && status.occupied != "-") {
                 readOrderInternal()
                 if (!homePollValid(gen, dev)) return
             }
-            if (status.slot < 1 || status.slot == loadedSlot) return
-            val meta = ble.info(status.slot)
-            if (!homePollValid(gen, dev)) return
-            val metaChanged = _ui.value.metadata[status.slot]?.crc != meta.crc
-            val cachedPreview = if (!metaChanged) _ui.value.previews[status.slot] else null
-            val px = cachedPreview ?: galleryCache.load(dev, meta)
-            synchronized(stateLock) {
-                if (!homePollValid(gen, dev) || _ui.value.status?.slot != status.slot) return
-                _ui.update { curState ->
-                    val previews = when {
-                        px != null -> curState.previews + (status.slot to px)
-                        metaChanged -> curState.previews - status.slot
-                        else -> curState.previews
-                    }
-                    val metadata = curState.metadata + (status.slot to meta)
-                    val name = metadata[status.slot]?.name?.takeIf { it.isNotEmpty() }
-                        ?: "图片 ${status.slot}"
-                    curState.copy(
-                        metadata = metadata,
-                        previews = previews,
-                        lastName = name,
-                        lastImage = px
-                    )
+            val slot = status.slot
+            if (slot < 1) return
+
+            val meta = if (status.metadata) {
+                try {
+                    ble.info(slot)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
                 }
-                loadedSlot = status.slot
-                lastDevice = dev
+            } else {
+                null
+            }
+            if (!homePollValid(gen, dev) || _ui.value.status?.slot != slot) return
+
+            val existingMeta = _ui.value.metadata[slot]
+            val metaChanged = meta != null && existingMeta != null && existingMeta.crc != meta.crc
+            val inMemory = if (metaChanged) null else _ui.value.previews[slot]
+            if (inMemory != null && loadedSlot == slot) {
+                if (meta != null) putMeta(meta)
+                return
+            }
+
+            var preview = inMemory ?: if (meta != null) {
+                try {
+                    galleryCache.load(dev, meta)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
+
+            var fetchedFromDevice = false
+            val failKey = "$dev:$slot:${meta?.crc.orEmpty()}"
+            val nowMs = System.currentTimeMillis()
+            if (preview == null && status.thumbnail) {
+                val inCooldown = homeThumbFailKey == failKey &&
+                    nowMs - homeThumbFailAtMs < HOME_THUMB_RETRY_COOLDOWN_MS
+                if (!inCooldown) {
+                    val fetched = try {
+                        ble.thumbnail(slot)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Throwable) {
+                        null
+                    }
+                    if (fetched != null) {
+                        preview = fetched
+                        fetchedFromDevice = true
+                        homeThumbFailKey = null
+                    } else {
+                        homeThumbFailKey = failKey
+                        homeThumbFailAtMs = nowMs
+                    }
+                }
+            }
+
+            val finalPreview = preview
+            val finalMeta = meta
+            var committed = false
+            synchronized(stateLock) {
+                if (homePollValid(gen, dev) && _ui.value.status?.slot == slot) {
+                    _ui.update { curState ->
+                        val previews = when {
+                            finalPreview != null -> curState.previews + (slot to finalPreview)
+                            metaChanged -> curState.previews - slot
+                            else -> curState.previews
+                        }
+                        val metadata = if (finalMeta != null) {
+                            curState.metadata + (slot to finalMeta)
+                        } else {
+                            curState.metadata
+                        }
+                        val name = finalMeta?.name?.takeIf { it.isNotEmpty() }
+                            ?: curState.metadata[slot]?.name?.takeIf { it.isNotEmpty() }
+                            ?: "图片 $slot"
+                        curState.copy(
+                            metadata = metadata,
+                            previews = previews,
+                            lastName = name,
+                            lastImage = finalPreview ?: curState.lastImage
+                        )
+                    }
+                    if (finalPreview != null || !status.thumbnail) {
+                        loadedSlot = slot
+                    }
+                    lastDevice = dev
+                    committed = true
+                }
+            }
+            if (!committed) {
+                if (fetchedFromDevice && finalPreview != null &&
+                    !_ui.value.previews.values.contains(finalPreview) && !finalPreview.isRecycled
+                ) {
+                    finalPreview.recycle()
+                }
+                return
+            }
+            if (fetchedFromDevice && finalMeta != null && finalPreview != null) {
+                val toSave = finalPreview
+                viewModelScope.launch {
+                    try {
+                        galleryCache.save(dev, finalMeta, toSave)
+                    } catch (_: Throwable) {
+                    }
+                }
             }
         } catch (ce: CancellationException) {
             throw ce
@@ -692,17 +778,29 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val refreshed = ble.refresh()
                 commitStatus(refreshed, token)
+                if (!syncSessionValid(token)) return@launch
                 readOrderInternal()
+                if (!syncSessionValid(token)) return@launch
                 val ids = deviceItems()
                 val dev = deviceId
                 val entries = mutableListOf<PictureMeta>()
-                var done = 0
-                var hits = 0
+                var infoFailed = 0
                 if (refreshed.metadata) {
-                    for (id in ids) {
+                    for ((index, id) in ids.withIndex()) {
                         if (!syncSessionValid(token)) return@launch
-                        updateSyncState(token) { it.copy(syncMessage = "核对图片 ${entries.size + 1} / ${ids.size}") }
-                        val m = ble.info(id)
+                        updateSyncState(token) { it.copy(syncMessage = "核对图片 ${index + 1} / ${ids.size}") }
+                        val m = try {
+                            ble.info(id)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            infoFailed++
+                            null
+                        }
+                        if (m == null) {
+                            if (!syncSessionValid(token)) return@launch
+                            continue
+                        }
                         var needPreview = false
                         val metaCommitted = synchronized(stateLock) {
                             if (!syncSessionValid(token)) {
@@ -722,7 +820,13 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         if (!metaCommitted) return@launch
                         entries.add(m)
                         if (needPreview) {
-                            val cached = galleryCache.load(dev, m)
+                            val cached = try {
+                                galleryCache.load(dev, m)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                                null
+                            }
                             if (cached != null) {
                                 val accepted = synchronized(stateLock) {
                                     if (!syncSessionValid(token)) {
@@ -740,40 +844,77 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                                 return@launch
                             }
                         }
-                        val hasPreview = synchronized(stateLock) {
+                    }
+                    if (infoFailed == 0) {
+                        try {
+                            galleryCache.prune(dev, entries)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+
+                val cachedCount = ids.count { _ui.value.previews.containsKey(it) }
+                var fetchedCount = 0
+                var failedCount = 0
+                var lastError = ""
+
+                if (!refreshed.thumbnail) {
+                    failedCount = (ids.size - cachedCount).coerceAtLeast(0)
+                    if (failedCount > 0) lastError = "当前固件不支持读取图片预览"
+                } else {
+                    for ((index, id) in ids.withIndex()) {
+                        if (!syncSessionValid(token)) return@launch
+                        val already = synchronized(stateLock) {
                             syncSessionValid(token) && _ui.value.previews.containsKey(id)
                         }
-                        if (hasPreview) hits++
-                    }
-                    galleryCache.prune(dev, entries)
-                }
-                for (id in ids) {
-                    if (!syncSessionValid(token)) return@launch
-                    val already = synchronized(stateLock) {
-                        syncSessionValid(token) && _ui.value.previews.containsKey(id)
-                    }
-                    if (already) { done++; continue }
-                    updateSyncState(token) { it.copy(syncMessage = "读取中 ${done + 1} / ${ids.size}") }
-                    val bmp = ble.thumbnail(id)
-                    val accepted = synchronized(stateLock) {
-                        if (!syncSessionValid(token)) {
-                            false
-                        } else {
-                            _ui.update { it.copy(previews = it.previews + (id to bmp)) }
-                            true
+                        if (already) continue
+                        updateSyncState(token) {
+                            it.copy(syncMessage = "读取中（已处理 $index / ${ids.size}）")
+                        }
+                        val bmp = try {
+                            ble.thumbnail(id)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (e: Throwable) {
+                            if (!syncSessionValid(token)) return@launch
+                            failedCount++
+                            lastError = (e.message?.takeIf { msg -> msg.isNotBlank() } ?: "读取失败")
+                            null
+                        }
+                        if (bmp == null) continue
+                        val accepted = synchronized(stateLock) {
+                            if (!syncSessionValid(token)) {
+                                false
+                            } else {
+                                _ui.update { it.copy(previews = it.previews + (id to bmp)) }
+                                true
+                            }
+                        }
+                        if (!accepted) {
+                            if (!bmp.isRecycled) bmp.recycle()
+                            return@launch
+                        }
+                        fetchedCount++
+                        val meta = synchronized(stateLock) { _ui.value.metadata[id] }
+                        if (meta != null) {
+                            try {
+                                galleryCache.save(dev, meta, bmp)
+                            } catch (ce: CancellationException) {
+                                throw ce
+                            } catch (_: Throwable) {
+                            }
                         }
                     }
-                    if (!accepted) {
-                        if (!bmp.isRecycled) bmp.recycle()
-                        return@launch
-                    }
-                    done++
-                    val meta = synchronized(stateLock) { _ui.value.metadata[id] }
-                    meta?.let { galleryCache.save(dev, it, bmp) }
                 }
-                updateSyncState(token) {
-                    it.copy(syncMessage = "已同步 $done 张 · 复用 $hits 张 · 新读取 ${done - hits} 张")
-                }
+
+                val summary = formatGallerySyncSummary(
+                    total = ids.size,
+                    cached = cachedCount,
+                    fetched = fetchedCount,
+                    failed = failedCount,
+                    lastError = lastError
+                )
+                updateSyncState(token) { it.copy(syncMessage = summary) }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
@@ -2617,5 +2758,9 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 note("下载失败，请检查网络后重试")
             }
         }
+    }
+
+    private companion object {
+        const val HOME_THUMB_RETRY_COOLDOWN_MS: Long = 15_000L
     }
 }

@@ -33,6 +33,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -139,10 +140,17 @@ fun ColumnScope.HomeScreen(
                     )
                 } else {
                     Box(
-                        modifier = innerModifier.background(BadgeColors.SecondarySurface).clickable { vm.openDevice() },
+                        modifier = innerModifier.background(BadgeColors.SecondarySurface).clickable { vm.openDeviceGallery() },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(text = "打开设备图库同步预览", color = BadgeColors.TextPrimary, fontSize = 15.sp)
+                        Text(
+                            text = "正在同步或点击读取吧唧图片",
+                            color = BadgeColors.TextPrimary,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 20.dp)
+                        )
                     }
                 }
             }

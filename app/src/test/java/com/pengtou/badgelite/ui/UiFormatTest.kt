@@ -56,4 +56,24 @@ class UiFormatTest {
         assertEquals("1.00 MB", formatStorageSize(1024L * 1024L))
         assertEquals("2.50 MB", formatStorageSize(2L * 1024L * 1024L + 512L * 1024L))
     }
+
+    @Test
+    fun gallerySyncSummarySeparatesCachedFetchedAndFailed() {
+        assertEquals("设备图库暂无图片", formatGallerySyncSummary(0, 0, 0, 0))
+        assertEquals("已同步 5/5 张（复用 3 · 新读取 2）", formatGallerySyncSummary(5, 3, 2, 0))
+        assertEquals(
+            "已同步 4/5 张，1 张未同步（吧唧拒绝操作：mini）",
+            formatGallerySyncSummary(5, 3, 1, 1, "吧唧拒绝操作：mini")
+        )
+        assertEquals("已同步 2/4 张，2 张未同步", formatGallerySyncSummary(4, 1, 1, 2, ""))
+    }
+
+    @Test
+    fun gallerySyncSummaryClampsCountsAndSanitizesError() {
+        assertEquals("已同步 2/2 张（复用 2 · 新读取 1）", formatGallerySyncSummary(2, 2, 1, 0))
+        val longMsg = "第一行\n第二行" + "x".repeat(80)
+        val s = formatGallerySyncSummary(3, 0, 1, 2, longMsg)
+        assertEquals(false, s.contains('\n'))
+        assertEquals(true, s.startsWith("已同步 1/3 张，2 张未同步（第一行 第二行"))
+    }
 }

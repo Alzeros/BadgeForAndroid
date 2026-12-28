@@ -1368,9 +1368,19 @@ class BadgeBleManager(
             if (!status.thumbnail) throw IllegalStateException("当前固件不支持读取图片")
             if (status.kind != 0) throw IllegalStateException("设备正忙，请稍后重试")
             if (!status.occupied.split(',').contains(slot.toString())) throw IllegalStateException("图片已不存在，请刷新图库")
-            val mini = !full && status.mini == 48
+            var mini = !full && status.mini == 48
             if (full && !status.qr) throw IllegalStateException("当前设备不支持高清读取")
-            if (mini) request(s, "V$slot", "OK mini $slot")
+            if (mini) {
+                try {
+                    request(s, "V$slot", "OK mini $slot")
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Throwable) {
+                    if (!isActive(s)) throw e
+                    // 某些槽位无法构建 mini 缩略图（如非 JPEG 数据），回退尝试按 JPEG 预览读取
+                    mini = false
+                }
+            }
 
             var offset = 0
             var data = ByteArray(0)

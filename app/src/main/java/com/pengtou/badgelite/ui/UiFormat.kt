@@ -23,3 +23,20 @@ internal fun formatStorageSize(bytes: Long): String {
     val mb = kb / 1024.0
     return "${"%.2f".format(Locale.ROOT, mb)} MB"
 }
+
+internal fun formatGallerySyncSummary(
+    total: Int,
+    cached: Int,
+    fetched: Int,
+    failed: Int,
+    lastError: String = ""
+): String {
+    if (total <= 0) return "设备图库暂无图片"
+    val shown = (cached + fetched).coerceIn(0, total)
+    if (failed <= 0) {
+        return "已同步 $shown/$total 张（复用 $cached · 新读取 $fetched）"
+    }
+    val reason = lastError.trim().replace('\n', ' ').take(40)
+    val suffix = if (reason.isNotEmpty()) "（$reason）" else ""
+    return "已同步 $shown/$total 张，$failed 张未同步$suffix"
+}
