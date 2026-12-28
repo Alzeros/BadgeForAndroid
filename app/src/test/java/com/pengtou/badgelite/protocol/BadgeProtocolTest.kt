@@ -349,4 +349,17 @@ class BadgeProtocolTest {
             BadgeProtocol.parseThumbnailHeader(makePacket(payloadSize = 50, slot = 2, offset = 60, total = 100), 2, 60, 100)
         }
     }
+
+    @Test
+    fun verifySelectedSlotRequiresExactSlotIncludingNotMinusOne() {
+        BadgeProtocol.verifySelectedSlot(5, 5)
+        val wrongSlot = assertThrows(IllegalStateException::class.java) {
+            BadgeProtocol.verifySelectedSlot(3, 5)
+        }
+        assertEquals("当前槽位未确认", wrongSlot?.message)
+        val unknownSlot = assertThrows(IllegalStateException::class.java) {
+            BadgeProtocol.verifySelectedSlot(-1, 5)
+        }
+        assertEquals("当前槽位未确认", unknownSlot?.message)
+    }
 }

@@ -303,6 +303,10 @@ object BadgeProtocol {
         }
     }
 
+    fun verifySelectedSlot(afterSlot: Int, expectedSlot: Int) {
+        if (afterSlot != expectedSlot) throw IllegalStateException("当前槽位未确认")
+    }
+
     fun parseThumbnailHeader(packet: ByteArray, expectedSlot: Int, expectedOffset: Int, previousTotal: Int): Int {
         val length = packet.size - 6
         if (packet.size <= 6 || (packet[0].toInt() and 0xFF) != 0x54) {

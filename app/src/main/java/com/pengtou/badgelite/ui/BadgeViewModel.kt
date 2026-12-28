@@ -29,6 +29,7 @@ import com.pengtou.badgelite.protocol.AiWatermarkMode
 import com.pengtou.badgelite.protocol.BadgeDevice
 import com.pengtou.badgelite.protocol.BadgeProtocol
 import com.pengtou.badgelite.protocol.BadgeStatus
+import com.pengtou.badgelite.protocol.CastProtocol
 import com.pengtou.badgelite.protocol.JpegValidator
 import com.pengtou.badgelite.protocol.NearbyNetwork
 import com.pengtou.badgelite.protocol.PictureMeta
@@ -114,8 +115,6 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeCast: WifiCastServer? = null
     private val castGeneration = AtomicInteger(0)
-    private var castTimeoutJob: Job? = null
-    private var castHintJob: Job? = null
 
     val ble: BadgeBleManager = BadgeBleManager(
         context = container.appContext,
@@ -269,10 +268,6 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         super.onCleared()
         pollJob?.cancel()
-        castTimeoutJob?.cancel()
-        castTimeoutJob = null
-        castHintJob?.cancel()
-        castHintJob = null
         castGeneration.incrementAndGet()
         val server = activeCast
         activeCast = null
@@ -281,7 +276,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             // IO coroutine so sockets are still released.
             CoroutineScope(Dispatchers.IO).launch {
                 try {
-                    server.stop()
+                    server.stopImmediate()
                 } catch (_: Throwable) {
                 }
             }
@@ -325,8 +320,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     fun onBackPress(): Boolean {
         val st = _ui.value
         if (st.dialog != null) { dismissDialog(); return true }
-        if (st.sending) return true
         if (st.castOpen) { closeCast(); return true }
+        if (st.sending) return true
         if (st.networkPage) { closeNetworkPage(); return true }
         if (st.editSlot > 0) { _ui.update { it.copy(editSlot = 0) }; return true }
         if (st.galleryOpen) {
@@ -346,10 +341,10 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun goTab(index: Int) {
         val st = _ui.value
+        closeCast()
         if (st.sending) return
         if (st.settingsOpen && st.configuring) return
         if (st.privacyOpen && st.storageBusy) return
-        closeCast()
         endSelection()
         if (st.deviceOpen) closeDevice()
         closeAiConfig()
@@ -1399,7 +1394,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.update { it.copy(sending = false) }
                 goTab(0)
                 val sec = "%.1f".format(Locale.ROOT, (System.currentTimeMillis() - start) / 1000.0)
-                note("吧唧已确认展示 · $sec 秒")
+                note("已保存并选中 · $sec 秒")
                 if (!chosenSaved) note("本地展示记录保存失败，请重试")
             } catch (ce: CancellationException) {
                 throw ce
@@ -1457,7 +1452,6 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val start = System.currentTimeMillis()
             var completed = 0
-            var chosenSaveFailed = false
             try {
                 for (i in ids.indices) {
                     _ui.update { it.copy(batchIndex = i, sentPercent = 0, transferBytes = 0) }
@@ -1466,16 +1460,26 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     if (stopBatch) throw IllegalStateException("已停止")
                     invalidatePreview(slots[i])
                     if (stopBatch) throw IllegalStateException("已停止")
-                    val crc = ble.upload(slots[i], frame)
+                    val crc = ble.upload(slots[i], frame, select = false)
                     rememberUpload(slots[i], ids[i], crc, frame)
                     completed++
-                    if (!saveChosenSafely(ids[i])) chosenSaveFailed = true
                 }
+                try {
+                    ble.command("S${slots.last()}")
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    val failMsg = "已保存 $completed 张，切换未确认，请刷新设备图库"
+                    _ui.update { it.copy(batchResult = failMsg) }
+                    note(failMsg)
+                    return@launch
+                }
+                val chosenSaved = saveChosenSafely(ids.last())
                 val sec = ceil((System.currentTimeMillis() - start) / 1000.0).toInt()
                 val msg = "已发送 $completed 张，用时 $sec 秒"
                 _ui.update { it.copy(batchResult = msg) }
                 note(msg)
-                if (chosenSaveFailed) note("本地展示记录保存失败，请重试")
+                if (!chosenSaved) note("本地展示记录保存失败，请重试")
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
@@ -1527,90 +1531,140 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     // ---------- 万人同频 ----------
 
-    fun startCast(id: Int) {
+    /** 打开「万人同频」面板，先让用户确认是否开启统一揭晓，再手动开始 30 秒会话。 */
+    fun openCast(id: Int) {
         val st = _ui.value
-        if (st.sending || st.operation || st.castPreparing || st.castActive || st.cropBusy) return
-        val gen = castGeneration.incrementAndGet()
+        if (st.sending || st.operation || st.cropBusy) return
+        closeCast()
         _ui.update {
             it.copy(
                 castOpen = true,
-                castPreparing = true,
-                castActive = false,
-                castDone = false,
+                castPhase = "idle",
+                castCode = "",
+                castSeconds = 0,
                 castCount = 0,
-                castImageId = id,
-                castHint = false
+                castReady = 0,
+                castDisplayOnly = false,
+                castErrors = 0,
+                castImageId = id
+            )
+        }
+    }
+
+    fun setCastTimedReveal(enabled: Boolean) {
+        val st = _ui.value
+        if (st.castPhase == "opening" || st.castPhase == "casting" || st.castPhase == "draining") return
+        if (st.castTimedReveal != enabled) {
+            _ui.update { it.copy(castTimedReveal = enabled) }
+        }
+    }
+
+    fun startCast() {
+        val st = _ui.value
+        val id = st.castImageId
+        if (!st.castOpen || id < 0 || st.sending || st.operation || st.cropBusy) return
+        if (st.castPhase == "opening" || st.castPhase == "casting" || st.castPhase == "draining") return
+        val revealMode = st.castTimedReveal
+        val gen = castGeneration.incrementAndGet()
+        val previous = activeCast
+        activeCast = null
+        _ui.update {
+            it.copy(
+                castPhase = "opening",
+                castCode = "",
+                castSeconds = 0,
+                castCount = 0,
+                castReady = 0,
+                castDisplayOnly = false,
+                castErrors = 0
             )
         }
         viewModelScope.launch {
-            var stage = 0
+            if (previous != null) {
+                try {
+                    previous.stopImmediate()
+                } catch (_: Throwable) {
+                }
+            }
+            var server: WifiCastServer? = null
             try {
                 val frame = imageProcessor.prepareFrame(id, _ui.value.photos)
                 if (gen != castGeneration.get()) return@launch
-                stage = 1
-                val jpeg = imageProcessor.encodeBaselineJpeg(frame, 262144) ?: throw IllegalStateException("encode")
+                // 优先压到图库单张上限 65,516 字节内（支持设备长按收藏），压不下再走最大 256 KiB 临时展示
+                val compact = imageProcessor.encodeBaselineJpeg(frame, CastProtocol.GALLERY_JPEG_LIMIT_BYTES)
+                val jpeg = compact ?: imageProcessor.encodeBaselineJpeg(frame, CastProtocol.MAX_JPEG_BYTES)
+                    ?: throw IllegalStateException("encode")
                 if (gen != castGeneration.get()) return@launch
+                _ui.update { it.copy(castDisplayOnly = jpeg.size > CastProtocol.GALLERY_JPEG_LIMIT_BYTES) }
                 val crc = JpegValidator.jpegCrc32UInt(jpeg)
-                val server = WifiCastServer(
-                    onCount = { count ->
+                val instance = WifiCastServer(
+                    onState = { s ->
                         if (gen == castGeneration.get()) {
-                            _ui.update { it.copy(castCount = count, castHint = false) }
+                            _ui.update {
+                                it.copy(
+                                    castPhase = s.phase,
+                                    castCode = s.code,
+                                    castSeconds = s.seconds,
+                                    castReady = s.ready,
+                                    castCount = s.count,
+                                    castErrors = s.errors
+                                )
+                            }
                         }
                     },
                     networkResolver = container.castNetworkResolver
                 )
-                activeCast = server
-                server.start(jpeg, crc)
-                if (gen != castGeneration.get()) { server.stop(); return@launch }
-                _ui.update { it.copy(castPreparing = false, castActive = true) }
-                castHintJob = viewModelScope.launch {
-                    delay(8000L)
-                    if (gen == castGeneration.get() && _ui.value.castActive && _ui.value.castCount == 0) {
-                        _ui.update { it.copy(castHint = true) }
-                    }
+                server = instance
+                activeCast = instance
+                instance.start(jpeg, crc, reveal = revealMode)
+                if (gen != castGeneration.get()) {
+                    instance.stopImmediate()
                 }
-                castTimeoutJob = viewModelScope.launch {
-                    delay(30000L)
-                    if (gen == castGeneration.get()) stopCast(showResult = true)
-                }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 if (gen == castGeneration.get()) {
                     activeCast = null
-                    _ui.update {
-                        it.copy(
-                            castPreparing = false,
-                            castActive = false,
-                            castDone = false,
-                            castOpen = false
-                        )
+                    try {
+                        server?.stopImmediate()
+                    } catch (_: Throwable) {
                     }
-                    note(if (stage == 0) "同频准备失败，请重试" else "同频暂不可用，请稍后重试")
+                    _ui.update { it.copy(castPhase = "failed") }
                 }
             }
         }
     }
 
-    fun stopCast(showResult: Boolean) {
-        val wasRunning = _ui.value.castActive || _ui.value.castPreparing
-        castGeneration.incrementAndGet()
-        castTimeoutJob?.cancel(); castTimeoutJob = null
-        castHintJob?.cancel(); castHintJob = null
-        val server = activeCast
-        activeCast = null
-        if (server != null) viewModelScope.launch { server.stop() }
-        _ui.update {
-            it.copy(
-                castPreparing = false,
-                castActive = false,
-                castHint = false,
-                castDone = if (showResult && it.castOpen && wasRunning) true else it.castDone
-            )
-        }
+    /** 统一揭晓按钮：通知服务器只向已 READY 的设备发送 SHOW。 */
+    fun showCast() {
+        activeCast?.show()
+    }
+
+    /** 停止同频按钮：停止通告并排空在途连接，完成后由服务端状态回调推进到 done。 */
+    fun stopCast() {
+        val server = activeCast ?: return
+        viewModelScope.launch { server.stop() }
     }
 
     fun closeCast() {
-        stopCast(showResult = false)
-        _ui.update { it.copy(castOpen = false, castDone = false, castCount = 0, castImageId = -1) }
+        if (!_ui.value.castOpen && activeCast == null) return
+        castGeneration.incrementAndGet()
+        val server = activeCast
+        activeCast = null
+        if (server != null) viewModelScope.launch(Dispatchers.IO) { server.stopImmediate() }
+        _ui.update {
+            it.copy(
+                castOpen = false,
+                castPhase = "idle",
+                castCode = "",
+                castSeconds = 0,
+                castCount = 0,
+                castReady = 0,
+                castDisplayOnly = false,
+                castErrors = 0,
+                castImageId = -1
+            )
+        }
     }
 
     // ---------- 相册裁剪 ----------

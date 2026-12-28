@@ -30,6 +30,19 @@ class CastProtocolTest {
     }
 
     @Test
+    fun announceRevealFlagUsesFlags2Only() {
+        val immediate = CastProtocol.buildAnnounce(12345L, 45822, 1024, 0x11223344L, reveal = false)
+        val reveal = CastProtocol.buildAnnounce(12345L, 45822, 1024, 0x11223344L, reveal = true)
+        assertEquals(CastProtocol.FLAG_IMMEDIATE.toByte(), immediate[7])
+        assertEquals(CastProtocol.FLAG_REVEAL.toByte(), reveal[7])
+        assertEquals(CastProtocol.FLAG_REVEAL, 2)
+        // 除 flags 外其余字段保持一致
+        for (i in 0 until 22) {
+            if (i != 7) assertEquals(immediate[i], reveal[i])
+        }
+    }
+
+    @Test
     fun parseRequestValidatesMagicAndDecodesUnsignedIds() {
         val buf = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
         buf.put("BCQ1".toByteArray())
@@ -40,12 +53,18 @@ class CastProtocolTest {
         assertEquals(0x89ABCDEFL, req!!.sessionId)
         assertEquals(0x00001024L, req.deviceId)
 
+        // deviceId 为 0 也有效
+        val zeroDevice = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
+            .put("BCQ1".toByteArray()).putInt(7).putInt(0).array()
+        assertEquals(0L, CastProtocol.parseRequest(zeroDevice)!!.deviceId)
+
         assertNull(CastProtocol.parseRequest("XXXX12345678".toByteArray()))
         assertNull(CastProtocol.parseRequest("BCQ1".toByteArray()))
+        assertNull(CastProtocol.parseRequest(ByteArray(13)))
     }
 
     @Test
-    fun responseHeaderEncodes18BytesLittleEndian() {
+    fun responseHeaderEncodes18BytesLittleEndianAndZeroesNonOkPayloadFields() {
         val hdr = CastProtocol.buildResponseHeader(status = 0, format = 1, width = 466, height = 466, payloadLen = 12345, crc = 0xDEADBEEFL)
         assertEquals(18, hdr.size)
         assertEquals("BCR1", String(hdr, 0, 4))
@@ -56,5 +75,21 @@ class CastProtocolTest {
         assertEquals(466, bb.getShort(8).toInt() and 0xFFFF)
         assertEquals(12345, bb.getInt(10))
         assertEquals(0xDEADBEEFL, bb.getInt(14).toLong() and 0xFFFFFFFFL)
+
+        for (status in listOf(CastProtocol.STATUS_ENDED, CastProtocol.STATUS_BUSY, 3, 4)) {
+            val nonOk = CastProtocol.buildResponseHeader(status = status, payloadLen = 9999, crc = 123L)
+            assertEquals(status, nonOk[4].toInt() and 0xFF)
+            for (i in 5 until 18) assertEquals(0, nonOk[i].toInt())
+        }
+    }
+
+    @Test
+    fun verificationCodeMatchesFirmwareSessionModuloSixDigits() {
+        assertEquals("000000", CastProtocol.verificationCode(0L))
+        assertEquals("000042", CastProtocol.verificationCode(42L))
+        assertEquals("456789", CastProtocol.verificationCode(123456789L))
+        assertEquals("000001", CastProtocol.verificationCode(1_000_001L))
+        assertEquals("967295", CastProtocol.verificationCode(0xFFFFFFFFL))
+        assertEquals(6, CastProtocol.verificationCode(0xFEDCBA98L).length)
     }
 }

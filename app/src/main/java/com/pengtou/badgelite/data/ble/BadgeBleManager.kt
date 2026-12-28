@@ -1242,7 +1242,10 @@ class BadgeBleManager(
             if (cmd == "?") readStatusLine(s).line
             else {
                 val reply = request(s, cmd, BadgeProtocol.expectedAck(cmd))
-                readStatusLine(s)
+                val after = readStatusLine(s).status
+                if (cmd.startsWith("S")) {
+                    BadgeProtocol.verifySelectedSlot(after.slot, cmd.substring(1).toInt())
+                }
                 reply
             }
         } finally {
@@ -1449,12 +1452,12 @@ class BadgeBleManager(
         }
     }
 
-    suspend fun upload(slot: Int, rgb565: ByteArray): String {
+    suspend fun upload(slot: Int, rgb565: ByteArray, select: Boolean = true): String {
         if (slot !in 1..24 || rgb565.size != JpegValidator.FRAME_BYTES) {
             throw IllegalArgumentException("请检查图库位置和图片尺寸")
         }
         return withContext(Dispatchers.Default) {
-            transfer(slot, rgb565).crc
+            transfer(slot, rgb565, select).crc
         }
     }
 
@@ -1467,7 +1470,7 @@ class BadgeBleManager(
 
     private data class TransferResult(val bytes: Int, val crc: String)
 
-    private suspend fun transfer(slot: Int, data: ByteArray): TransferResult {
+    private suspend fun transfer(slot: Int, data: ByteArray, select: Boolean = true): TransferResult {
         val isBenchmark = slot == 0
         val s = reserve()
         s.uploading = true
@@ -1558,9 +1561,11 @@ class BadgeBleManager(
             if (isBenchmark) return TransferResult(s.total, "")
 
             saved = true
-            request(s, "S$slot", "OK select $slot")
-            val after = readStatusLine(s).status
-            if (after.slot != slot && after.slot != -1) throw IllegalStateException("当前槽位不符")
+            if (select) {
+                request(s, "S$slot", "OK select $slot")
+                val after = readStatusLine(s).status
+                BadgeProtocol.verifySelectedSlot(after.slot, slot)
+            }
             return TransferResult(s.total, crc)
         } catch (e: CancellationException) {
             throw e

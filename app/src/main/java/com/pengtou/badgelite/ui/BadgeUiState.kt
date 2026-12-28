@@ -80,13 +80,16 @@ data class BadgeUiState(
     val nearby: List<NearbyNetwork> = emptyList(),
     val scanHint: String = "",
 
-    // 万人同频
-    val castPreparing: Boolean = false,
-    val castActive: Boolean = false,
-    val castDone: Boolean = false,
+    // 万人同频（idle / opening / casting / draining / done / failed）
+    val castTimedReveal: Boolean = false,
+    val castPhase: String = "idle",
+    val castCode: String = "",
+    val castSeconds: Int = 0,
     val castCount: Int = 0,
+    val castReady: Int = 0,
+    val castDisplayOnly: Boolean = false,
+    val castErrors: Int = 0,
     val castImageId: Int = -1,
-    val castHint: Boolean = false,
 
     // 图库搜索与筛选
     val filter: Int = 0,

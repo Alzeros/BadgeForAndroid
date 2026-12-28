@@ -379,7 +379,7 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
         Text("请勿断开蓝牙", color = BadgeColors.Muted)
     } else {
         PrimaryActionButton("发送到我的吧唧", enabled = !state.operation) { vm.chooseSlotAndSend(id) }
-        PrimaryActionButton("万人同频", enabled = !state.operation) { vm.startCast(id) }
+        PrimaryActionButton("万人同频", enabled = !state.operation && !state.sending) { vm.openCast(id) }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)

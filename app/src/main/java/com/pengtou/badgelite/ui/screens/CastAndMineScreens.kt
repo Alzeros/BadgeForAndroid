@@ -27,6 +27,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -68,24 +71,165 @@ import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 @Composable
 fun ColumnScope.CastPanelScreen(state: BadgeUiState, vm: BadgeViewModel) {
     if (state.castImageId >= 0) {
-        WorkCircleImage(id = state.castImageId, photos = state.photos, modifier = Modifier.fillMaxWidth(0.72f))
-    }
-    if (state.castPreparing || state.castActive) {
+        WorkCircleImage(id = state.castImageId, photos = state.photos, modifier = Modifier.fillMaxWidth(0.56f))
         Text(
-            text = if (state.castPreparing) "正在准备同频图片…" else "正在同频…",
-            fontSize = 16.sp,
-            color = BadgeColors.TextPrimary
+            text = vm.workName(state.castImageId),
+            fontSize = 17.sp,
+            color = BadgeColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
         )
-        if (state.castCount > 0) {
-            Text("已送达 ${state.castCount} 台", fontSize = 16.sp, color = BadgeColors.Pink)
+    }
+
+    when (state.castPhase) {
+        "casting" -> {
+            Text(
+                text = "核对码  ${state.castCode}   ·   ${state.castSeconds} 秒",
+                fontSize = 21.sp,
+                fontWeight = FontWeight.Bold,
+                color = BadgeColors.Pink,
+                textAlign = TextAlign.Center
+            )
+            Text(
+                text = "在各台吧唧下拉打开 Cast，数字一致再点 OK。",
+                fontSize = 13.sp,
+                color = BadgeColors.Muted,
+                lineHeight = 19.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "已送达 ${state.castCount} 台" + if (state.castTimedReveal) "    已就绪 ${state.castReady} 台" else "",
+                fontSize = 18.sp,
+                color = BadgeColors.TextPrimary,
+                textAlign = TextAlign.Center
+            )
+            if (state.castTimedReveal) {
+                PrimaryActionButton(
+                    label = "统一揭晓 · ${state.castReady} 台",
+                    enabled = state.castReady > 0
+                ) { vm.showCast() }
+                Text(
+                    text = "只揭晓已就绪的设备，超时会取消。",
+                    fontSize = 13.sp,
+                    color = BadgeColors.Muted,
+                    textAlign = TextAlign.Center
+                )
+            }
+            if (state.castSeconds <= 22 && state.castReady == 0 && state.castCount == 0) {
+                Text(
+                    text = "暂无回应，请检查设备是否已加入相同的局域网并打开 Cast。",
+                    fontSize = 13.sp,
+                    color = BadgeColors.Muted,
+                    lineHeight = 19.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Button(
+                onClick = { vm.stopCast() },
+                modifier = Modifier.fillMaxWidth(),
+                border = secondaryButtonBorder(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = BadgeColors.SecondarySurface,
+                    contentColor = BadgeColors.TextPrimary
+                )
+            ) { Text("停止同频") }
         }
-        if (state.castHint) {
-            Text("暂未收到吧唧回应，请稍后重试", fontSize = 13.sp, color = BadgeColors.Muted, lineHeight = 21.sp)
+
+        "opening", "draining" -> {
+            Text(
+                text = if (state.castPhase == "opening") "正在准备同频图片…" else "正在核对送达结果…",
+                fontSize = 15.sp,
+                color = BadgeColors.Muted,
+                textAlign = TextAlign.Center
+            )
         }
-        PrimaryActionButton("停止同频") { vm.stopCast(showResult = true) }
-    } else if (state.castDone) {
-        Text("同频已结束，已送达 ${state.castCount} 台", fontSize = 16.sp, color = BadgeColors.TextPrimary)
-        PrimaryActionButton("完成") { vm.closeCast() }
+
+        else -> {
+            if (state.castPhase == "done") {
+                Text(
+                    text = "同频已结束，已送达 ${state.castCount} 台",
+                    fontSize = 16.sp,
+                    color = BadgeColors.Pink,
+                    textAlign = TextAlign.Center
+                )
+            } else if (state.castPhase == "failed") {
+                Text(
+                    text = "同频暂不可用，请检查连接后重试。已送达 ${state.castCount} 台",
+                    fontSize = 15.sp,
+                    color = BadgeColors.Pink,
+                    lineHeight = 21.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text("统一揭晓", fontSize = 17.sp, color = BadgeColors.TextPrimary)
+                Switch(
+                    checked = state.castTimedReveal,
+                    onCheckedChange = { vm.setCastTimedReveal(it) },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = BadgeColors.Pink,
+                        uncheckedThumbColor = BadgeColors.Muted,
+                        uncheckedTrackColor = BadgeColors.SecondarySurface,
+                        uncheckedBorderColor = BadgeColors.PanelBorder
+                    )
+                )
+            }
+            Text(
+                text = if (state.castTimedReveal) "等大家就绪后，点击一次统一揭晓。" else "每台吧唧确认后立即展示，轻触屏幕恢复原图。",
+                fontSize = 13.sp,
+                color = BadgeColors.Muted,
+                lineHeight = 19.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "测试版仅限可信局域网。组内其他人也可能下载本图，请勿发送私密内容。",
+                fontSize = 13.sp,
+                color = BadgeColors.Muted,
+                lineHeight = 19.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Text(
+                text = "默认临时展示。长按吧唧上的图片收藏到本机图库，轻触退出。",
+                fontSize = 13.sp,
+                color = BadgeColors.Muted,
+                lineHeight = 19.sp,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth()
+            )
+            PrimaryActionButton("开始同频 · 30 秒") { vm.startCast() }
+        }
+    }
+
+    if (state.castDisplayOnly && state.castPhase == "casting") {
+        Text(
+            text = "图片超过图库单张大小限制，本次仅可临时展示。",
+            fontSize = 14.sp,
+            color = BadgeColors.Pink,
+            lineHeight = 20.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
+        )
+    }
+    if (state.castErrors > 0) {
+        Text(
+            text = "未确认请求 ${state.castErrors} 次，含重复尝试。",
+            fontSize = 14.sp,
+            color = BadgeColors.Muted,
+            lineHeight = 20.sp,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth()
+        )
     }
 }
 

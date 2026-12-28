@@ -2,14 +2,17 @@ package com.pengtou.badgelite.data
 
 import com.pengtou.badgelite.data.cast.CastBindTarget
 import com.pengtou.badgelite.data.cast.CastNetworkResolver
+import com.pengtou.badgelite.data.cast.CastSessionState
 import com.pengtou.badgelite.data.cast.WifiCastServer
 import com.pengtou.badgelite.protocol.CastProtocol
 import com.pengtou.badgelite.protocol.JpegValidator
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.DataInputStream
@@ -20,10 +23,10 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 
 class WifiCastServerTest {
     private val loopbackResolver = object : CastNetworkResolver {
@@ -33,76 +36,24 @@ class WifiCastServerTest {
         }
     }
 
-    @Test
-    fun servesJpegDeduplicatesDeviceIdAndRejectsBadRequests() = runBlocking {
-        val counts = CopyOnWriteArrayList<Int>()
-        val jpeg = ByteArray(1024) { (it * 7).toByte() }
-        val crc = JpegValidator.jpegCrc32UInt(jpeg)
-        val server = WifiCastServer(
-            onCount = { counts.add(it) },
-            networkResolver = loopbackResolver,
-            preferredTcpPort = 0,
-            preferredUdpPort = 0,
-            drainTimeoutMs = 300L
-        )
-        server.start(jpeg, crc)
-        try {
-            val port = server.activeTcpPort
-            val sessionId = server.activeSessionId
-            assertTrue(port > 0)
-            assertTrue(sessionId != 0L)
+    private class StateProbe {
+        val latest = AtomicReference<CastSessionState?>(null)
+        val history = CopyOnWriteArrayList<CastSessionState>()
+        val onState: (CastSessionState) -> Unit = { s ->
+            history.add(s)
+            latest.set(s)
+        }
 
-            // 1. 合法请求（deviceId = 101）
-            fun pull(sid: Long, did: Long, sendAck: Boolean = true): Pair<Int, ByteArray> {
-                Socket(InetAddress.getLoopbackAddress(), port).use { sock ->
-                    sock.soTimeout = 3000
-                    val req = ByteBuffer.allocate(12).order(ByteOrder.LITTLE_ENDIAN)
-                        .put("BCQ1".toByteArray())
-                        .putInt(sid.toInt())
-                        .putInt(did.toInt())
-                        .array()
-                    sock.getOutputStream().write(req)
-                    sock.getOutputStream().flush()
-                    val dis = DataInputStream(sock.getInputStream())
-                    val hdr = ByteArray(18)
-                    dis.readFully(hdr)
-                    assertEquals("BCR1", String(hdr, 0, 4))
-                    val bb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
-                    val status = bb.get(4).toInt() and 0xFF
-                    val len = bb.getInt(10)
-                    val body = if (status == 0 && len > 0) ByteArray(len).also { dis.readFully(it) } else ByteArray(0)
-                    if (status == 0 && sendAck) {
-                        sock.getOutputStream().write(byteArrayOf(0x00))
-                        sock.getOutputStream().flush()
-                    }
-                    return status to body
-                }
+        fun phase(): String? = latest.get()?.phase
+
+        suspend fun awaitPhase(target: String, timeoutMs: Long = 3000L): CastSessionState {
+            val deadline = System.currentTimeMillis() + timeoutMs
+            while (System.currentTimeMillis() < deadline) {
+                val s = latest.get()
+                if (s != null && s.phase == target) return s
+                delay(15)
             }
-
-            val (st1, body1) = pull(sessionId, 101L)
-            assertEquals(0, st1)
-            assertArrayEquals(jpeg, body1)
-
-            // 2. 相同 deviceId 重复拉取不重复计数
-            val (st2, _) = pull(sessionId, 101L)
-            assertEquals(0, st2)
-
-            // 3. 新设备 deviceId = 202 计数变为 2
-            val (st3, _) = pull(sessionId, 202L)
-            assertEquals(0, st3)
-
-            // 4. 错误 sessionId 返回 status = 1
-            val (st4, _) = pull(sessionId xor 1L, 303L, sendAck = false)
-            assertEquals(1, st4)
-
-            // 等待服务端处理回执
-            val deadline = System.currentTimeMillis() + 2000
-            while ((counts.lastOrNull() ?: 0) < 2 && System.currentTimeMillis() < deadline) {
-                Thread.sleep(20)
-            }
-            assertEquals(listOf(1, 2), counts)
-        } finally {
-            server.stop()
+            throw AssertionError("等待阶段 $target 超时，当前=$latest，历史=${history.map { it.phase + ":" + it.count + "/" + it.ready + "/" + it.errors }}")
         }
     }
 
@@ -122,328 +73,130 @@ class WifiCastServerTest {
         return ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN)
     }
 
-    @Test
-    fun broadcastsAnnounceDatagramRepeatedlyOnLoopback() = runBlocking {
-        val lo = loopback()
-        val receiver = DatagramSocket(null).apply {
-            reuseAddress = false
-            bind(InetSocketAddress(lo, 0))
-        }
-        val jpeg = ByteArray(512) { (it * 3).toByte() }
-        val crc = JpegValidator.jpegCrc32UInt(jpeg)
-        val server = WifiCastServer(
-            onCount = {},
-            networkResolver = loopbackResolver,
-            preferredTcpPort = 0,
-            preferredUdpPort = 0,
-            drainTimeoutMs = 100L,
-            targetUdpPort = receiver.localPort
-        )
-        try {
-            receiver.soTimeout = 3000
-            server.start(jpeg, crc)
-            val expected = CastProtocol.buildAnnounce(
-                server.activeSessionId,
-                server.activeTcpPort,
-                jpeg.size,
-                crc
-            )
-            val pkt = DatagramPacket(ByteArray(64), 64)
-            receiver.receive(pkt)
-            assertEquals(CastProtocol.ANNOUNCE_BYTES, pkt.length)
-            assertArrayEquals(expected, pkt.data.copyOf(pkt.length))
+    private class Pulled(val status: Int, val body: ByteArray, val rawHeader: ByteBuffer)
 
-            // 周期重发，内容与首次完全一致
-            val second = DatagramPacket(ByteArray(64), 64)
-            receiver.receive(second)
-            assertEquals(CastProtocol.ANNOUNCE_BYTES, second.length)
-            assertArrayEquals(expected, second.data.copyOf(second.length))
-        } finally {
-            receiver.close()
-            server.stop()
+    private fun pullOnce(port: Int, sid: Long, did: Long, sendAck: Boolean = true, magic: String = "BCQ1"): Pulled {
+        Socket(loopback(), port).use { sock ->
+            sock.soTimeout = 3000
+            val out = sock.getOutputStream()
+            out.write(requestBytes(sid, did, magic))
+            out.flush()
+            val dis = DataInputStream(sock.getInputStream())
+            val hdr = readResponseHeader(dis)
+            val status = hdr.get(4).toInt() and 0xFF
+            val len = hdr.getInt(10)
+            val body = if (status == 0 && len > 0) ByteArray(len).also { dis.readFully(it) } else ByteArray(0)
+            if (status == 0 && sendAck) {
+                out.write(byteArrayOf(0x00))
+                out.flush()
+            }
+            return Pulled(status, body, hdr)
         }
     }
 
     @Test
-    fun stopDrainsInFlightDownloadAndReleasesListener() = runBlocking {
-        val counts = CopyOnWriteArrayList<Int>()
-        val jpeg = ByteArray(2048) { (it * 11).toByte() }
+    fun immediateModeDeliversDeduplicatesDevicesAndDrainsOnStop() = runBlocking {
+        val probe = StateProbe()
+        val jpeg = ByteArray(2048) { (it * 7).toByte() }
         val crc = JpegValidator.jpegCrc32UInt(jpeg)
         val server = WifiCastServer(
-            onCount = { counts.add(it) },
+            onState = probe.onState,
             networkResolver = loopbackResolver,
             preferredTcpPort = 0,
             preferredUdpPort = 0,
-            drainTimeoutMs = 3000L
+            sessionDurationMs = 8000L
         )
-        server.start(jpeg, crc)
+        server.start(jpeg, crc, reveal = false)
         val port = server.activeTcpPort
-        val sessionId = server.activeSessionId
+        val sid = server.activeSessionId
         try {
-            Socket(loopback(), port).use { sock ->
-                sock.soTimeout = 2000
-                sock.getOutputStream().write(requestBytes(sessionId, 777L))
-                sock.getOutputStream().flush()
-                val dis = DataInputStream(sock.getInputStream())
+            val initial = probe.awaitPhase("casting")
+            assertTrue(port > 0)
+            assertTrue(sid != 0L)
+            assertEquals(CastProtocol.verificationCode(sid), initial.code)
+            assertEquals(6, initial.code.length)
+            assertTrue(initial.seconds in 1..8)
+
+            val r1 = pullOnce(port, sid, 101L)
+            assertEquals(0, r1.status)
+            assertArrayEquals(jpeg, r1.body)
+            pullOnce(port, sid, 101L)
+            pullOnce(port, sid, 202L)
+
+            val wrongSid = pullOnce(port, sid xor 1L, 303L, sendAck = false)
+            assertEquals(CastProtocol.STATUS_ENDED, wrongSid.status)
+            assertEquals(0, wrongSid.body.size)
+            for (i in 5 until 18) assertEquals(0, wrongSid.rawHeader.get(i).toInt())
+
+            probe.awaitPhase("casting")
+            val deadline = System.currentTimeMillis() + 2000
+            while ((probe.latest.get()?.count ?: 0) < 2 && System.currentTimeMillis() < deadline) delay(20)
+            assertEquals(2, probe.latest.get()?.count)
+
+            // 一个在途连接在 stop 后完成回执，随后会话收尾为 done
+            val inflight = Socket(loopback(), port)
+            try {
+                inflight.soTimeout = 3000
+                inflight.getOutputStream().write(requestBytes(sid, 303L))
+                inflight.getOutputStream().flush()
+                val dis = DataInputStream(inflight.getInputStream())
                 val hdr = readResponseHeader(dis)
                 assertEquals(0, hdr.get(4).toInt() and 0xFF)
-                val len = hdr.getInt(10)
-                assertEquals(jpeg.size, len)
-                val body = ByteArray(len)
+                val body = ByteArray(hdr.getInt(10))
                 dis.readFully(body)
                 assertArrayEquals(jpeg, body)
-                assertTrue(counts.isEmpty())
 
                 val stopJob = async(Dispatchers.IO) { server.stop() }
-                // 等待监听端口关闭，确认 stop 已进入排空在途连接的阶段
-                val deadline = System.currentTimeMillis() + 2000
-                var listenerClosed = false
-                while (System.currentTimeMillis() < deadline) {
-                    try {
-                        Socket().apply {
-                            connect(InetSocketAddress(loopback(), port), 100)
-                        }.close()
-                        Thread.sleep(10)
-                    } catch (_: IOException) {
-                        listenerClosed = true
-                        break
-                    }
-                }
-                assertTrue(listenerClosed)
-                assertTrue("stop 应在排空在途下载，而不是提前关闭连接", counts.isEmpty())
-
-                // 在排空期间完成回执
-                sock.getOutputStream().write(byteArrayOf(0x00))
-                sock.getOutputStream().flush()
+                probe.awaitPhase("draining")
                 stopJob.await()
-            }
-            assertEquals(listOf(1), counts)
-            assertEquals(0L, server.activeSessionId)
 
-            // 停止后监听端口已释放，可重新绑定
-            var rebound = false
-            val probeDeadline = System.currentTimeMillis() + 1000
-            while (!rebound && System.currentTimeMillis() < probeDeadline) {
-                try {
-                    ServerSocket().use { probe ->
-                        probe.reuseAddress = true
-                        probe.bind(InetSocketAddress("0.0.0.0", port))
-                    }
-                    rebound = true
-                } catch (_: IOException) {
-                    Thread.sleep(20)
+                inflight.getOutputStream().write(byteArrayOf(0x00))
+                inflight.getOutputStream().flush()
+                val done = probe.awaitPhase("done", 3000L)
+                assertEquals(3, done.count)
+                assertEquals(0, done.ready)
+                assertEquals(0L, server.activeSessionId)
+
+                // 监听已释放，端口可重新绑定
+                ServerSocket().use { probeSock ->
+                    probeSock.reuseAddress = true
+                    probeSock.bind(InetSocketAddress("0.0.0.0", port))
                 }
+            } finally {
+                inflight.close()
             }
-            assertTrue(rebound)
-            // 重复 stop 安全
             server.stop()
         } finally {
-            server.stop()
+            server.stopImmediate()
         }
     }
 
     @Test
-    fun rejectsMalformedRequestWithStatus3() = runBlocking {
-        val jpeg = ByteArray(256) { it.toByte() }
-        val server = WifiCastServer(
-            onCount = {},
-            networkResolver = loopbackResolver,
-            preferredTcpPort = 0,
-            preferredUdpPort = 0,
-            drainTimeoutMs = 100L
-        )
-        server.start(jpeg, JpegValidator.jpegCrc32UInt(jpeg))
-        try {
-            Socket(loopback(), server.activeTcpPort).use { sock ->
-                sock.soTimeout = 2000
-                sock.getOutputStream().write(requestBytes(1L, 2L, magic = "XXXX"))
-                sock.getOutputStream().flush()
-                val hdr = readResponseHeader(DataInputStream(sock.getInputStream()))
-                assertEquals(3, hdr.get(4).toInt() and 0xFF)
-                assertEquals(0, hdr.getInt(10))
-            }
-        } finally {
-            server.stop()
-        }
-    }
-
-    @Test
-    fun rejectsConnectionsBeyondMaxConnectionsWithStatus2() = runBlocking {
-        val jpeg = ByteArray(256) { it.toByte() }
+    fun revealModeWaitsForReadyAndRevealsOnlyReadyDevices() = runBlocking {
+        val probe = StateProbe()
+        val jpeg = ByteArray(4096) { (it * 5).toByte() }
         val crc = JpegValidator.jpegCrc32UInt(jpeg)
         val server = WifiCastServer(
-            onCount = {},
+            onState = probe.onState,
             networkResolver = loopbackResolver,
             preferredTcpPort = 0,
             preferredUdpPort = 0,
-            drainTimeoutMs = 200L
+            sessionDurationMs = 10000L,
+            readyTimeoutMs = 6000L,
+            drawAckTimeoutMs = 2500L
         )
-        server.start(jpeg, crc)
+        server.start(jpeg, crc, reveal = true)
         val port = server.activeTcpPort
-        val sessionId = server.activeSessionId
-        val held = mutableListOf<Socket>()
+        val sid = server.activeSessionId
+
+        val peerA = Socket(loopback(), port)
+        val peerB = Socket(loopback(), port)
         try {
-            repeat(CastProtocol.MAX_CONNECTIONS) {
-                val sock = Socket(loopback(), port)
-                sock.soTimeout = 2000
-                // 只发送半个请求，使处理协程阻塞在读取请求上，从而占满并发额度
-                sock.getOutputStream().write(byteArrayOf(0x42))
-                sock.getOutputStream().flush()
-                held.add(sock)
-            }
-            var busyStatus = -1
-            val deadline = System.currentTimeMillis() + 3000
-            while (busyStatus != 2 && System.currentTimeMillis() < deadline) {
-                val status = try {
-                    Socket(loopback(), port).use { sock ->
-                        sock.soTimeout = 1000
-                        sock.getOutputStream().write(requestBytes(sessionId, 1L))
-                        sock.getOutputStream().flush()
-                        val hdr = readResponseHeader(DataInputStream(sock.getInputStream()))
-                        hdr.get(4).toInt() and 0xFF
-                    }
-                } catch (_: IOException) {
-                    -1
-                }
-                if (status == 2) {
-                    busyStatus = 2
-                } else {
-                    Thread.sleep(20)
-                }
-            }
-            assertEquals(2, busyStatus)
-        } finally {
-            held.forEach { runCatching { it.close() } }
-            server.stop()
-        }
-    }
+            probe.awaitPhase("casting")
 
-    @Test
-    fun stopClosesIdleConnectionAfterDrainTimeout() = runBlocking {
-        val jpeg = ByteArray(512) { (it * 5).toByte() }
-        val drainTimeoutMs = 200L
-        val server = WifiCastServer(
-            onCount = {},
-            networkResolver = loopbackResolver,
-            preferredTcpPort = 0,
-            preferredUdpPort = 0,
-            drainTimeoutMs = drainTimeoutMs
-        )
-        server.start(jpeg, JpegValidator.jpegCrc32UInt(jpeg))
-        val idle = Socket(loopback(), server.activeTcpPort)
-        try {
-            idle.soTimeout = 2000
-            // 完成一次正文拉取但不发 ACK，确保连接已在 activeSockets 且 handler 正等待 ACK
-            val out = idle.getOutputStream()
-            out.write(requestBytes(server.activeSessionId, 4242L))
-            out.flush()
-            val dis = DataInputStream(idle.getInputStream())
-            val hdr = readResponseHeader(dis)
-            assertEquals(0, hdr.get(4).toInt() and 0xFF)
-            val len = hdr.getInt(10)
-            assertEquals(jpeg.size, len)
-            val body = ByteArray(len)
-            dis.readFully(body)
-            assertArrayEquals(jpeg, body)
-
-            // 读超时短于服务端 ACK 超时：若 stop 未关闭连接，读取会超时并判失败
-            idle.soTimeout = 1000
-            val started = System.currentTimeMillis()
-            server.stop()
-            val elapsed = System.currentTimeMillis() - started
-            assertTrue("stop 应等待排空超时后再强制关闭空闲连接（elapsed=$elapsed）", elapsed >= drainTimeoutMs)
-            assertEquals(0L, server.activeSessionId)
-
-            val closed = try {
-                idle.getInputStream().read() == -1
-            } catch (_: SocketTimeoutException) {
-                false
-            } catch (_: IOException) {
-                true
-            }
-            assertTrue("stop 返回后连接应已关闭", closed)
-        } finally {
-            runCatching { idle.close() }
-            server.stop()
-        }
-    }
-
-    @Test
-    fun startValidatesImageAndTransportBeforeBinding() = runBlocking {
-        val server = WifiCastServer(
-            onCount = {},
-            networkResolver = loopbackResolver,
-            preferredTcpPort = 0,
-            preferredUdpPort = 0,
-            drainTimeoutMs = 100L
-        )
-        var rejected = false
-        try {
-            server.start(ByteArray(0), 0L)
-        } catch (_: IllegalArgumentException) {
-            rejected = true
-        }
-        assertTrue(rejected)
-        assertEquals(0L, server.activeSessionId)
-
-        rejected = false
-        try {
-            server.start(ByteArray(CastProtocol.MAX_JPEG_BYTES + 1), 0L)
-        } catch (_: IllegalArgumentException) {
-            rejected = true
-        }
-        assertTrue(rejected)
-
-        val noTransport = object : CastNetworkResolver {
-            override fun resolve(): CastBindTarget? = null
-        }
-        val unavailable = WifiCastServer(
-            onCount = {},
-            networkResolver = noTransport,
-            preferredTcpPort = 0,
-            preferredUdpPort = 0,
-            drainTimeoutMs = 100L
-        )
-        var noTransportFailed = false
-        try {
-            unavailable.start(ByteArray(16), 0L)
-        } catch (_: IllegalStateException) {
-            noTransportFailed = true
-        }
-        assertTrue(noTransportFailed)
-        assertEquals(0L, unavailable.activeSessionId)
-
-        // 失败后不影响正常启动
-        server.start(ByteArray(16), 0L)
-        try {
-            assertTrue(server.activeTcpPort > 0)
-            assertTrue(server.activeSessionId != 0L)
-        } finally {
-            server.stop()
-        }
-    }
-
-    @Test
-    fun fallsBackToEphemeralTcpPortWhenPreferredPortIsOccupied() = runBlocking {
-        val blocker = ServerSocket(0, 1, InetAddress.getByName("0.0.0.0"))
-        val busyPort = blocker.localPort
-        val jpeg = ByteArray(256) { (it * 3).toByte() }
-        val crc = JpegValidator.jpegCrc32UInt(jpeg)
-        val server = WifiCastServer(
-            onCount = {},
-            networkResolver = loopbackResolver,
-            preferredTcpPort = busyPort,
-            preferredUdpPort = 0,
-            drainTimeoutMs = 200L
-        )
-        try {
-            server.start(jpeg, crc)
-            val port = server.activeTcpPort
-            assertTrue(port > 0)
-            assertTrue(port != busyPort)
-            Socket(loopback(), port).use { sock ->
-                sock.soTimeout = 2000
-                sock.getOutputStream().write(requestBytes(server.activeSessionId, 9L))
+            fun readBody(sock: Socket, did: Long) {
+                sock.soTimeout = 3000
+                sock.getOutputStream().write(requestBytes(sid, did))
                 sock.getOutputStream().flush()
                 val dis = DataInputStream(sock.getInputStream())
                 val hdr = readResponseHeader(dis)
@@ -452,9 +205,308 @@ class WifiCastServerTest {
                 dis.readFully(body)
                 assertArrayEquals(jpeg, body)
             }
+
+            readBody(peerA, 111L)
+            readBody(peerB, 222L)
+
+            // B 未发送 READY，此时 reveal 不应视为就绪
+            assertEquals(0, probe.latest.get()?.ready ?: 0)
+
+            peerA.getOutputStream().write(byteArrayOf(CastProtocol.SIGNAL_READY.toByte()))
+            peerA.getOutputStream().flush()
+
+            val readyStateDeadline = System.currentTimeMillis() + 2000
+            while ((probe.latest.get()?.ready ?: 0) < 1 && System.currentTimeMillis() < readyStateDeadline) delay(20)
+            val readyState = probe.latest.get()!!
+            assertEquals("casting", readyState.phase)
+            assertEquals(1, readyState.ready)
+            assertEquals(0, readyState.count)
+
+            // A 收到 SHOW 前不能先收到展示回执；B 会在 show() 时被服务端断开而不收到 SHOW
+            server.show()
+            assertEquals("draining", probe.awaitPhase("draining").phase)
+
+            // B：只应读到 EOF 或连接关闭，绝不能收到 0x11 SHOW
+            peerB.soTimeout = 2000
+            val bByte = try {
+                peerB.getInputStream().read()
+            } catch (_: IOException) {
+                -1
+            }
+            assertNotEquals(CastProtocol.SIGNAL_SHOW, bByte)
+
+            // A：应收到 0x11 SHOW，随后回复 0 回执
+            peerA.soTimeout = 2000
+            val showByte = peerA.getInputStream().read()
+            assertEquals(CastProtocol.SIGNAL_SHOW, showByte)
+            peerA.getOutputStream().write(byteArrayOf(0x00))
+            peerA.getOutputStream().flush()
+
+            val done = probe.awaitPhase("done", 3000L)
+            val trace = probe.history.joinToString { "${it.phase}(c=${it.count},r=${it.ready},e=${it.errors})" }
+            assertEquals("count 不符，轨迹=$trace, done=$done", 1, done.count)
+            assertEquals(0, done.ready)
+            assertEquals("errors 不符，轨迹=$trace", 0, done.errors)
+            assertEquals(0L, server.activeSessionId)
         } finally {
-            server.stop()
+            peerA.close()
+            peerB.close()
+            server.stopImmediate()
+        }
+    }
+
+    @Test
+    fun revealShowWithoutReadyDevicesIsNoOpAndBroadcastsFlags2() = runBlocking {
+        val receiver = DatagramSocket(null).apply {
+            reuseAddress = false
+            bind(InetSocketAddress(loopback(), 0))
+            soTimeout = 3000
+        }
+        val probe = StateProbe()
+        val jpeg = ByteArray(1024) { (it * 3).toByte() }
+        val crc = JpegValidator.jpegCrc32UInt(jpeg)
+        val server = WifiCastServer(
+            onState = probe.onState,
+            networkResolver = loopbackResolver,
+            preferredTcpPort = 0,
+            preferredUdpPort = 0,
+            targetUdpPort = receiver.localPort,
+            sessionDurationMs = 6000L
+        )
+        try {
+            server.start(jpeg, crc, reveal = true)
+            probe.awaitPhase("casting")
+
+            val pkt1 = DatagramPacket(ByteArray(64), 64)
+            receiver.receive(pkt1)
+            assertEquals(CastProtocol.ANNOUNCE_BYTES, pkt1.length)
+            val expected = CastProtocol.buildAnnounce(server.activeSessionId, server.activeTcpPort, jpeg.size, crc, reveal = true)
+            assertArrayEquals(expected, pkt1.data.copyOf(pkt1.length))
+            assertEquals(2, pkt1.data[7].toInt() and 0xFF)
+
+            val pkt2 = DatagramPacket(ByteArray(64), 64)
+            receiver.receive(pkt2)
+            assertArrayEquals(expected, pkt2.data.copyOf(pkt2.length))
+
+            // 没有已就绪设备时 show() 不改变阶段
+            server.show()
+            delay(150)
+            assertEquals("casting", probe.phase())
+
+            server.stopImmediate()
+            assertEquals("done", probe.awaitPhase("done").phase)
+        } finally {
+            receiver.close()
+            server.stopImmediate()
+        }
+    }
+
+    @Test
+    fun malformedRequestsGetEndedStatusWithoutErrorCount() = runBlocking {
+        val probe = StateProbe()
+        val server = WifiCastServer(
+            onState = probe.onState,
+            networkResolver = loopbackResolver,
+            preferredTcpPort = 0,
+            preferredUdpPort = 0,
+            sessionDurationMs = 5000L
+        )
+        server.start(ByteArray(256) { it.toByte() }, 0L)
+        try {
+            probe.awaitPhase("casting")
+            val res = pullOnce(server.activeTcpPort, 1L, 2L, sendAck = false, magic = "XXXX")
+            assertEquals(CastProtocol.STATUS_ENDED, res.status)
+            assertEquals(0, res.body.size)
+            assertEquals(0, res.rawHeader.getInt(10))
+            delay(100)
+            assertEquals(0, probe.latest.get()?.errors)
+        } finally {
+            server.stopImmediate()
+        }
+    }
+
+    @Test
+    fun seventeenthConcurrentClientReceivesBusyStatus() = runBlocking {
+        val probe = StateProbe()
+        val server = WifiCastServer(
+            onState = probe.onState,
+            networkResolver = loopbackResolver,
+            preferredTcpPort = 0,
+            preferredUdpPort = 0,
+            sessionDurationMs = 10000L,
+            requestTimeoutMs = 10000L
+        )
+        server.start(ByteArray(256) { it.toByte() }, JpegValidator.jpegCrc32UInt(ByteArray(256)), reveal = false)
+        val port = server.activeTcpPort
+        val sid = server.activeSessionId
+        val held = mutableListOf<Socket>()
+        try {
+            probe.awaitPhase("casting")
+            repeat(CastProtocol.MAX_CONNECTIONS) {
+                val sock = Socket(loopback(), port)
+                sock.soTimeout = 3000
+                sock.getOutputStream().write(byteArrayOf(0x42))
+                sock.getOutputStream().flush()
+                held.add(sock)
+            }
+            delay(150)
+
+            var busyStatus = -1
+            val deadline = System.currentTimeMillis() + 3000
+            while (busyStatus != CastProtocol.STATUS_BUSY && System.currentTimeMillis() < deadline) {
+                val status = try {
+                    Socket(loopback(), port).use { sock ->
+                        sock.soTimeout = 1000
+                        sock.getOutputStream().write(requestBytes(sid, 1L))
+                        sock.getOutputStream().flush()
+                        val hdr = readResponseHeader(DataInputStream(sock.getInputStream()))
+                        hdr.get(4).toInt() and 0xFF
+                    }
+                } catch (_: IOException) {
+                    -1
+                }
+                if (status == CastProtocol.STATUS_BUSY) busyStatus = status else delay(20)
+            }
+            assertEquals(CastProtocol.STATUS_BUSY, busyStatus)
+        } finally {
+            held.forEach { runCatching { it.close() } }
+            server.stopImmediate()
+        }
+    }
+
+    @Test
+    fun timeoutAndUnackedDisconnectCountErrors() = runBlocking {
+        val probe = StateProbe()
+        val jpeg = ByteArray(512) { (it * 11).toByte() }
+        val server = WifiCastServer(
+            onState = probe.onState,
+            networkResolver = loopbackResolver,
+            preferredTcpPort = 0,
+            preferredUdpPort = 0,
+            sessionDurationMs = 8000L,
+            requestTimeoutMs = 400L,
+            immediateAckTimeoutMs = 600L
+        )
+        server.start(jpeg, JpegValidator.jpegCrc32UInt(jpeg))
+        try {
+            probe.awaitPhase("casting")
+            // 1. 连接后不发请求，请求读取超时关闭
+            val idle = Socket(loopback(), server.activeTcpPort)
+            idle.soTimeout = 2000
+            val idleRead = try {
+                idle.getInputStream().read()
+            } catch (_: IOException) {
+                -1
+            }
+            idle.close()
+            assertEquals(-1, idleRead)
+
+            val deadline = System.currentTimeMillis() + 2000
+            while ((probe.latest.get()?.errors ?: 0) < 1 && System.currentTimeMillis() < deadline) delay(20)
+            assertEquals(1, probe.latest.get()?.errors)
+
+            // 2. 拉取正文后不发送回执直接关闭 → 计入未确认
+            pullOnce(server.activeTcpPort, server.activeSessionId, 999L, sendAck = false)
+            val deadline2 = System.currentTimeMillis() + 2000
+            while ((probe.latest.get()?.errors ?: 0) < 2 && System.currentTimeMillis() < deadline2) delay(20)
+            assertEquals(2, probe.latest.get()?.errors)
+            assertEquals(0, probe.latest.get()?.count)
+        } finally {
+            server.stopImmediate()
+        }
+    }
+
+    @Test
+    fun fixedTcpPortOccupiedFailsInsteadOfUsingEphemeralPort() = runBlocking {
+        val blocker = ServerSocket()
+        blocker.reuseAddress = true
+        blocker.bind(InetSocketAddress("0.0.0.0", 0))
+        val busyPort = blocker.localPort
+        val probe = StateProbe()
+        val server = WifiCastServer(
+            onState = probe.onState,
+            networkResolver = loopbackResolver,
+            preferredTcpPort = busyPort,
+            preferredUdpPort = 0
+        )
+        try {
+            var failed = false
+            try {
+                server.start(ByteArray(256), 0L)
+            } catch (_: IllegalStateException) {
+                failed = true
+            }
+            assertTrue("固定 TCP 端口被占用时必须失败，不能回退到临时端口", failed)
+            assertEquals(0L, server.activeSessionId)
+        } finally {
+            server.stopImmediate()
             blocker.close()
+        }
+    }
+
+    @Test
+    fun startValidatesImageAndTransportAndStopImmediateClosesActivePeers() = runBlocking {
+        val probe = StateProbe()
+        val server = WifiCastServer(
+            onState = probe.onState,
+            networkResolver = loopbackResolver,
+            preferredTcpPort = 0,
+            preferredUdpPort = 0,
+            sessionDurationMs = 5000L,
+            immediateAckTimeoutMs = 5000L
+        )
+        var rejected = false
+        try {
+            server.start(ByteArray(0), 0L)
+        } catch (_: IllegalArgumentException) {
+            rejected = true
+        }
+        assertTrue(rejected)
+
+        val noTransport = WifiCastServer(
+            onState = {},
+            networkResolver = object : CastNetworkResolver {
+                override fun resolve(): CastBindTarget? = null
+            },
+            preferredTcpPort = 0,
+            preferredUdpPort = 0
+        )
+        var noTransportFailed = false
+        try {
+            noTransport.start(ByteArray(16), 0L)
+        } catch (_: IllegalStateException) {
+            noTransportFailed = true
+        }
+        assertTrue(noTransportFailed)
+        noTransport.stopImmediate()
+
+        val jpeg = ByteArray(1024) { it.toByte() }
+        server.start(jpeg, JpegValidator.jpegCrc32UInt(jpeg))
+        probe.awaitPhase("casting")
+        val sock = Socket(loopback(), server.activeTcpPort)
+        try {
+            sock.soTimeout = 2000
+            sock.getOutputStream().write(requestBytes(server.activeSessionId, 42L))
+            sock.getOutputStream().flush()
+            val dis = DataInputStream(sock.getInputStream())
+            val hdr = readResponseHeader(dis)
+            assertEquals(0, hdr.get(4).toInt() and 0xFF)
+            dis.skipBytes(hdr.getInt(10))
+
+            val t0 = System.currentTimeMillis()
+            server.stopImmediate()
+            assertTrue(System.currentTimeMillis() - t0 < 1500L)
+            assertEquals("done", probe.phase())
+            val afterStop = try {
+                sock.getInputStream().read()
+            } catch (_: IOException) {
+                -1
+            }
+            assertEquals(-1, afterStop)
+            assertEquals(0L, server.activeSessionId)
+        } finally {
+            sock.close()
+            server.stopImmediate()
         }
     }
 }
