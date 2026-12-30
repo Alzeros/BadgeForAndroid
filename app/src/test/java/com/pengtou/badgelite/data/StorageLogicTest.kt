@@ -37,14 +37,14 @@ class StorageLogicTest {
         val cache = GalleryCache(dir)
         val dev = "AA:BB:CC:DD:EE:FF"
         val prefix = GalleryCache.prefixOf(dev)
-        assertTrue(prefix.startsWith("badge_preview_v1_"))
-        assertEquals("badge_preview_v1_4142_", GalleryCache.prefixOf("AB"))
+        assertTrue(prefix.startsWith("badge_preview_v2_"))
+        assertEquals("badge_preview_v2_4142_", GalleryCache.prefixOf("AB"))
         assertEquals("", GalleryCache.prefixOf(""))
         assertEquals("", GalleryCache.prefixOf("bad\ndevice"))
         assertEquals("", GalleryCache.prefixOf("bad\u007fdevice"))
-        assertTrue(GalleryCache.prefixOf("a".repeat(80)).startsWith("badge_preview_v1_"))
+        assertTrue(GalleryCache.prefixOf("a".repeat(80)).startsWith("badge_preview_v2_"))
         assertEquals("", GalleryCache.prefixOf("a".repeat(81)))
-        assertTrue(GalleryCache.prefixOf("中".repeat(26) + "ab").startsWith("badge_preview_v1_")) // 80 UTF-8 bytes
+        assertTrue(GalleryCache.prefixOf("中".repeat(26) + "ab").startsWith("badge_preview_v2_")) // 80 UTF-8 bytes
         assertEquals("", GalleryCache.prefixOf("中".repeat(27))) // 81 UTF-8 bytes
         assertEquals("3_a1b2c3d4.png", GalleryCache.suffixOf(PictureMeta(3, "a1b2c3d4", "ok")))
         assertEquals("", GalleryCache.suffixOf(PictureMeta(0, "a1b2c3d4", "bad")))
@@ -54,7 +54,8 @@ class StorageLogicTest {
 
         val keep = File(dir, "${prefix}1_11111111.png").apply { writeBytes(byteArrayOf(1)) }
         val stale = File(dir, "${prefix}2_22222222.png").apply { writeBytes(byteArrayOf(2)) }
-        val otherDevice = File(dir, "badge_preview_v1_00_2_22222222.png").apply { writeBytes(byteArrayOf(4)) }
+        val legacySameDev = File(dir, "${GalleryCache.legacyPrefixOf(dev)}1_11111111.png").apply { writeBytes(byteArrayOf(7)) }
+        val otherDevice = File(dir, "badge_preview_v2_00_2_22222222.png").apply { writeBytes(byteArrayOf(4)) }
         val userWork = File(dir, "art_1700000000.png").apply { writeBytes(byteArrayOf(3)) }
         val invalidSuffix = File(dir, "${prefix}25_22222222.png").apply { writeBytes(byteArrayOf(5)) }
         val tempFile = File(dir, "${prefix}2_22222222.png.1700_1.tmp").apply { writeBytes(byteArrayOf(6)) }
@@ -62,6 +63,7 @@ class StorageLogicTest {
         cache.pruneSync(dev, listOf(PictureMeta(1, "11111111", "kept")))
         assertTrue(keep.exists())
         assertFalse(stale.exists())
+        assertFalse(legacySameDev.exists())
         assertTrue(otherDevice.exists())
         assertTrue(userWork.exists())
         assertTrue(invalidSuffix.exists())
@@ -758,5 +760,53 @@ class StorageLogicTest {
         assertEquals(listOf(pngId), afterDelete.favorites)
         assertFalse(gifFile.exists())
         assertEquals(saved.photos[0], afterDelete.photos[0])
+    }
+
+    @Test
+    fun galleryCacheSupportsGifAndG2VariantsInSaveLoadPruneStatsAndClear() = runTest {
+        val dir = tmp.newFolder("cache_gif_variants")
+        val cache = GalleryCache(dir)
+        val dev = "AA:BB:CC:DD:EE:FF"
+        val metaG1 = PictureMeta(1, "aaaaaaaa", "小动图")
+        val metaG2 = PictureMeta(2, "bbbbbbbb", "大动图")
+        val staleG1 = PictureMeta(3, "cccccccc", "过期动图")
+        val gifBytes = "GIF89a".toByteArray(Charsets.US_ASCII) + ByteArray(20) { it.toByte() }
+
+        assertEquals("1_aaaaaaaa.gif", GalleryCache.suffixOf(metaG1, "gif"))
+        assertEquals("2_bbbbbbbb.g2", GalleryCache.suffixOf(metaG2, "g2"))
+
+        val savedGif = cache.saveGif(dev, metaG1, gifBytes)
+        assertNotNull(savedGif)
+        assertEquals(savedGif!!.absolutePath, cache.loadGifFile(dev, metaG1)?.absolutePath)
+        assertFalse(cache.hasG2Marker(dev, metaG1))
+
+        // 切换到 G2 标记应清理旧 .gif
+        cache.saveG2Marker(dev, metaG1)
+        assertNull(cache.loadGifFile(dev, metaG1))
+        assertTrue(cache.hasG2Marker(dev, metaG1))
+
+        // 再存回 GIF 应清理 .g2
+        cache.saveGif(dev, metaG1, gifBytes)
+        assertNotNull(cache.loadGifFile(dev, metaG1))
+        assertFalse(cache.hasG2Marker(dev, metaG1))
+
+        cache.saveG2Marker(dev, metaG2)
+        cache.saveGif(dev, staleG1, gifBytes)
+
+        val (countBefore, bytesBefore) = cache.cacheStatsSync()
+        assertEquals(3, countBefore)
+        assertEquals((gifBytes.size * 2 + 1).toLong(), bytesBefore)
+
+        cache.pruneSync(dev, listOf(metaG1, metaG2))
+        assertNotNull(cache.loadGifFile(dev, metaG1))
+        assertTrue(cache.hasG2Marker(dev, metaG2))
+        assertNull(cache.loadGifFile(dev, staleG1))
+
+        cache.clearMediaVariants(dev, metaG2)
+        assertFalse(cache.hasG2Marker(dev, metaG2))
+
+        val removed = cache.clearAll()
+        assertEquals(1, removed)
+        assertEquals(0 to 0L, cache.cacheStatsSync())
     }
 }

@@ -34,6 +34,7 @@ import com.pengtou.badgelite.protocol.BadgeStatus
 import com.pengtou.badgelite.protocol.BondRef
 import com.pengtou.badgelite.protocol.JpegValidator
 import com.pengtou.badgelite.protocol.PictureMeta
+import com.pengtou.badgelite.protocol.WofiGifCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -72,6 +73,14 @@ interface BadgeBleListener {
 }
 
 class ThumbnailInterruptedException : Exception("已中断图片读取")
+
+enum class DeviceSlotMediaKind { STATIC, GIF_EMBEDDED, GIF_COVER_ONLY }
+
+data class DeviceThumbnailResult(
+    val bitmap: Bitmap,
+    val mediaKind: DeviceSlotMediaKind = DeviceSlotMediaKind.STATIC,
+    val gifBytes: ByteArray? = null
+)
 
 data class ReadBenchmarkResult(
     val slot: Int,
@@ -1648,7 +1657,15 @@ class BadgeBleManager(
         expectedCrc: String = "",
         progress: ((Int) -> Unit)? = null,
         shouldContinue: (() -> Boolean)? = null
-    ): Bitmap {
+    ): Bitmap = thumbnailResult(slot, full, expectedCrc, progress, shouldContinue).bitmap
+
+    suspend fun thumbnailResult(
+        slot: Int,
+        full: Boolean = false,
+        expectedCrc: String = "",
+        progress: ((Int) -> Unit)? = null,
+        shouldContinue: (() -> Boolean)? = null
+    ): DeviceThumbnailResult {
         if (slot !in 1..24) throw IllegalArgumentException("图片位置无效")
         val s = reserve()
         var highPriority = false
@@ -1681,7 +1698,8 @@ class BadgeBleManager(
 
             if (mini) {
                 if (data.size != 48 * 48 * 2) throw IllegalStateException("缩略图长度错误")
-                withContext(Dispatchers.Default) { imageProcessor.rgb565LeToBitmap(data, 48) }
+                val bmp = withContext(Dispatchers.Default) { imageProcessor.rgb565LeToBitmap(data, 48) }
+                DeviceThumbnailResult(bitmap = bmp)
             } else {
                 if ((data[data.size - 2].toInt() and 0xFF) != 0xFF || (data[data.size - 1].toInt() and 0xFF) != 0xD9) {
                     throw IllegalStateException("图片不完整，请重新读取")
@@ -1690,8 +1708,21 @@ class BadgeBleManager(
                     if (expectedCrc.isNotEmpty() && JpegValidator.jpegCrc32(data) != expectedCrc) {
                         throw IllegalStateException("图片已变更，请刷新预览")
                     }
-                    BitmapFactory.decodeByteArray(data, 0, data.size)
+                    val bmp = BitmapFactory.decodeByteArray(data, 0, data.size)
                         ?: throw IllegalStateException("无法读取图片")
+                    val g1 = WofiGifCodec.extractWofiG1(data)
+                    when {
+                        g1 != null -> DeviceThumbnailResult(
+                            bitmap = bmp,
+                            mediaKind = DeviceSlotMediaKind.GIF_EMBEDDED,
+                            gifBytes = g1.gifBytes
+                        )
+                        WofiGifCodec.parseWofiG2Ref(data) != null -> DeviceThumbnailResult(
+                            bitmap = bmp,
+                            mediaKind = DeviceSlotMediaKind.GIF_COVER_ONLY
+                        )
+                        else -> DeviceThumbnailResult(bitmap = bmp)
+                    }
                 }
             }
         } finally {
@@ -1755,6 +1786,16 @@ class BadgeBleManager(
         }
     }
 
+    /** 原样发送预打包好的 Baseline JPEG（例如携带 WOFI-G1 APP15 动图段的复合 JPEG）。 */
+    suspend fun uploadJpeg(slot: Int, jpeg: ByteArray, select: Boolean = true): String {
+        if (slot !in 1..24 || jpeg.size !in 64..WofiGifCodec.JPEG_STORE_LIMIT || !JpegValidator.isBaselineSof0(jpeg)) {
+            throw IllegalArgumentException("JPEG 动图包无效或超过 64 KB 上限")
+        }
+        return withContext(Dispatchers.Default) {
+            transfer(slot, ByteArray(0), select, preEncodedJpeg = jpeg).crc
+        }
+    }
+
     suspend fun benchmark(rgb565: ByteArray): Int {
         if (rgb565.size != JpegValidator.FRAME_BYTES) {
             throw IllegalArgumentException("测速需要 466×466 RGB565 图片")
@@ -1806,7 +1847,12 @@ class BadgeBleManager(
 
     private data class TransferResult(val bytes: Int, val crc: String)
 
-    private suspend fun transfer(slot: Int, data: ByteArray, select: Boolean = true): TransferResult {
+    private suspend fun transfer(
+        slot: Int,
+        data: ByteArray,
+        select: Boolean = true,
+        preEncodedJpeg: ByteArray? = null
+    ): TransferResult {
         val isBenchmark = slot == 0
         val s = reserve()
         s.uploading = true
@@ -1830,7 +1876,15 @@ class BadgeBleManager(
             if (initial.kind != 0) throw IllegalStateException("设备已有传输，请稍后重试")
 
             var jpeg: ByteArray? = null
-            if (initial.jpg) {
+            if (preEncodedJpeg != null) {
+                if (!initial.jpg) {
+                    throw IllegalStateException("当前固件不支持 JPEG / 动图写入")
+                }
+                if (preEncodedJpeg.size !in 64..if (expanded) WofiGifCodec.JPEG_STORE_LIMIT else 256 * 1024) {
+                    throw IllegalStateException("动图包超出设备单槽大小限制")
+                }
+                jpeg = preEncodedJpeg
+            } else if (initial.jpg) {
                 stage = "正在压缩图片…"
                 sessionState(s, true, stage)
                 checkActive(s)

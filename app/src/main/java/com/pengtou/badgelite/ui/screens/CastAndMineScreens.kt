@@ -727,15 +727,12 @@ fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
     val heroShape = RoundedCornerShape(16.dp)
     val groupShape = RoundedCornerShape(16.dp)
     val bat = state.status?.battery ?: -1
-    val deviceTitle = when {
-        state.connected -> state.selectedName.ifEmpty { "已连接的吧唧" }
-        state.bound.isNotEmpty() -> state.selectedName.ifEmpty { "已绑定的吧唧" }
-        else -> "我的设备"
-    }
+    val deviceName = state.selectedName.ifEmpty { "吧唧" }
+    val deviceTitle = "设备管理"
     val deviceSubtitle = when {
-        state.connected -> if (bat >= 0) "已连接 · 电量 $bat%" else "已连接 · 点击管理设备"
-        state.bound.isNotEmpty() -> "离线 · 点击查看或重新连接"
-        else -> "点击搜索并配对附近的吧唧"
+        state.connected -> if (bat >= 0) "$deviceName · 电量 $bat% · 配网与测速" else "$deviceName · 配网、轮播间隔与测速"
+        state.bound.isNotEmpty() -> "$deviceName · 离线 · 配网与蓝牙诊断"
+        else -> "搜索配对、网络配置与蓝牙测速"
     }
 
     // 设备状态入口卡：承接顶部标题，避免下方列表悬在空屏中央
@@ -795,7 +792,11 @@ fun ColumnScope.MineScreen(state: BadgeUiState, vm: BadgeViewModel) {
                 .padding(horizontal = 10.dp, vertical = 4.dp)
         ) {
             Text(
-                text = if (state.connected) "已连接" else if (state.bound.isNotEmpty()) "重连" else "去连接",
+                text = when {
+                    state.connected -> "已连接"
+                    state.bound.isNotEmpty() -> "离线"
+                    else -> "未连接"
+                },
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 color = if (state.connected) BadgeColors.StyleActiveText else BadgeColors.Pink

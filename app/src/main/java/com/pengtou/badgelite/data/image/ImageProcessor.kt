@@ -23,6 +23,7 @@ import androidx.exifinterface.media.ExifInterface
 import com.pengtou.badgelite.R
 import com.pengtou.badgelite.data.storage.LocalWorksLogic
 import com.pengtou.badgelite.protocol.JpegValidator
+import com.pengtou.badgelite.protocol.WofiGifCodec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -54,6 +55,12 @@ data class CropBounds(
 data class StagedGifDraft(
     val file: File,
     val sizeBytes: Long
+)
+
+data class PreparedWofiG1(
+    val jpegBytes: ByteArray,
+    val coverBitmap: Bitmap,
+    val gifBytes: ByteArray
 )
 
 /**
@@ -481,6 +488,82 @@ class ImageProcessor(context: Context) {
         }
     }
 
+    /** 将本地小 GIF 校验并封装为 WOFI-G1 复合 JPEG（黑底 466×466 封面 + APP15 原始动图，总长 ≤ 65516 B）。 */
+    suspend fun prepareWofiG1Jpeg(id: Int, photos: List<String>): PreparedWofiG1 = withContext(Dispatchers.IO) {
+        val filename = LocalWorksLogic.workFilenameOf(id, photos)
+        if (!LocalWorksLogic.isGifWorkFilename(filename)) {
+            throw IllegalArgumentException("仅支持 GIF 动图作品")
+        }
+        val file = File(appContext.filesDir, filename!!)
+        if (!file.isFile) {
+            throw IllegalStateException("动图文件不存在")
+        }
+        val len = file.length()
+        if (len > WofiGifCodec.G1_MAX_GIF_BYTES.toLong()) {
+            val kb = "%.1f".format(java.util.Locale.ROOT, len / 1024.0)
+            throw IllegalArgumentException(
+                "动图体积过大（$kb KB），蓝牙小动图需与封面合计 ≤ 64 KB；更大动图请通过吧唧 Web 页面上传，或等待大动图蓝牙通道接入"
+            )
+        }
+        val gifBytes = file.readBytes()
+        WofiGifCodec.inspectForBadge(gifBytes, maxBytes = WofiGifCodec.G1_MAX_GIF_BYTES)
+
+        val budget = WofiGifCodec.JPEG_STORE_LIMIT - gifBytes.size - WofiGifCodec.G1_HEADER_OVERHEAD
+        if (budget < WofiGifCodec.MIN_COVER_BUDGET) {
+            throw IllegalArgumentException("动图与封面合计超过 64 KB 上限，请换更小的 GIF")
+        }
+        currentCoroutineContext().ensureActive()
+
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+            throw IllegalStateException("无法解析 GIF 封面")
+        }
+        val decodeOpts = BitmapFactory.Options().apply {
+            inSampleSize = computeSampleSize(bounds.outWidth, bounds.outHeight, JpegValidator.EDGE)
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val firstFrame = BitmapFactory.decodeFile(file.absolutePath, decodeOpts)
+            ?: throw IllegalStateException("无法解析 GIF 封面")
+        val edgeInt = JpegValidator.EDGE
+        val cover = Bitmap.createBitmap(edgeInt, edgeInt, Bitmap.Config.ARGB_8888)
+        var handedOff = false
+        try {
+            val canvas = Canvas(cover)
+            canvas.drawColor(Color.BLACK)
+            val sw = firstFrame.width.toFloat()
+            val sh = firstFrame.height.toFloat()
+            val scale = edgeInt.toFloat() / max(sw, sh)
+            val drawW = sw * scale
+            val drawH = sh * scale
+            val left = (edgeInt - drawW) / 2f
+            val top = (edgeInt - drawH) / 2f
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(firstFrame, null, RectF(left, top, left + drawW, top + drawH), paint)
+
+            var coverJpeg: ByteArray? = null
+            for (quality in COVER_JPEG_QUALITIES) {
+                currentCoroutineContext().ensureActive()
+                val baos = ByteArrayOutputStream()
+                if (cover.compress(Bitmap.CompressFormat.JPEG, quality, baos)) {
+                    val bytes = baos.toByteArray()
+                    if (bytes.size <= budget && JpegValidator.isBaselineSof0(bytes)) {
+                        coverJpeg = bytes
+                        break
+                    }
+                }
+            }
+            val validCover = coverJpeg
+                ?: throw IllegalArgumentException("动图与封面合计超过 64 KB 上限，请换更小的 GIF")
+            val packed = WofiGifCodec.packWofiG1(validCover, gifBytes, zoom = false)
+            handedOff = true
+            PreparedWofiG1(jpegBytes = packed, coverBitmap = cover, gifBytes = gifBytes)
+        } finally {
+            if (!firstFrame.isRecycled) firstFrame.recycle()
+            if (!handedOff && !cover.isRecycled) cover.recycle()
+        }
+    }
+
     /** 清理创作页暂存的 GIF 草稿文件。 */
     suspend fun clearCropGifDrafts() = withContext(Dispatchers.IO) {
         val draftDir = File(appContext.cacheDir, "crop_draft")
@@ -581,16 +664,11 @@ class ImageProcessor(context: Context) {
         private const val MAX_DECODE_SIDE = 2048
         private const val DEFAULT_JPEG_LIMIT_BYTES = 256 * 1024
         private val JPEG_QUALITIES = intArrayOf(85, 78, 68, 55, 42, 30)
+        private val COVER_JPEG_QUALITIES = intArrayOf(85, 78, 68, 55, 42, 30, 22, 16)
         private val draftSeq = AtomicLong(0L)
 
         fun isGifHeader(bytes: ByteArray, length: Int = bytes.size): Boolean =
-            length >= 6 &&
-                bytes[0] == 'G'.code.toByte() &&
-                bytes[1] == 'I'.code.toByte() &&
-                bytes[2] == 'F'.code.toByte() &&
-                bytes[3] == '8'.code.toByte() &&
-                (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
-                bytes[5] == 'a'.code.toByte()
+            WofiGifCodec.isGifHeader(bytes, length)
 
         val THEME_DRAWABLES: List<Int> = listOf(
             R.drawable.gojo_00,

@@ -38,7 +38,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -68,13 +67,14 @@ import com.pengtou.badgelite.ui.BadgeViewModel
 import com.pengtou.badgelite.ui.intervalLabel
 import com.pengtou.badgelite.ui.isHdPreviewWidth
 import com.pengtou.badgelite.ui.theme.BadgeColors
-import com.pengtou.badgelite.ui.theme.BadgeSlider
 import com.pengtou.badgelite.ui.theme.BadgeTextField
+import com.pengtou.badgelite.ui.theme.GifBadgePill
+import com.pengtou.badgelite.ui.theme.GifCircleImage
 import com.pengtou.badgelite.ui.theme.PrimaryActionButton
 import com.pengtou.badgelite.ui.theme.SettingRow
 import com.pengtou.badgelite.ui.theme.SettingTile
 import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
-import kotlin.math.roundToInt
+import java.io.File
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -84,12 +84,11 @@ fun ColumnScope.DevicePageScreen(
     onRequestBleScan: () -> Unit,
     onRequestBleReconnect: () -> Unit
 ) {
-    Text(state.bleInfo, fontSize = 15.sp, color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
-    if (state.speedResult.isNotEmpty()) {
-        Text(state.speedResult, fontSize = 14.sp, color = BadgeColors.Pink, modifier = Modifier.align(Alignment.Start))
-    }
-
     if (!state.connected) {
+        Text(state.bleInfo, fontSize = 15.sp, color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
+        if (state.speedResult.isNotEmpty()) {
+            Text(state.speedResult, fontSize = 14.sp, color = BadgeColors.Pink, modifier = Modifier.align(Alignment.Start))
+        }
         if (state.bound.isNotEmpty()) {
             PrimaryActionButton("重新连接", onClick = onRequestBleReconnect)
         } else {
@@ -111,28 +110,8 @@ fun ColumnScope.DevicePageScreen(
         val bat = state.status?.battery ?: -1
         val batText = if (bat < 0) "读取状态" else "$bat%" + if (state.status?.charging == true) " · 充电中" else ""
         SettingRow(state.selectedName.ifEmpty { "吧唧" }, batText, enabled = !busy) { vm.control("") }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            SettingTile(
-                label = "发图测速",
-                value = if (state.testing && !state.testingRead) "${state.sentPercent}%" else "手机 → 吧唧",
-                enabled = !busy,
-                modifier = Modifier.weight(1f)
-            ) { vm.testSpeed() }
-            SettingTile(
-                label = "回读测速",
-                value = if (state.testing && state.testingRead) "${state.sentPercent}%" else "吧唧 → 手机",
-                enabled = !busy,
-                modifier = Modifier.weight(1f)
-            ) { vm.testReadSpeed() }
-        }
-        if (state.bound.isNotEmpty()) {
-            SettingRow("设备网络", "加密连接", enabled = !busy) { vm.openNetworkPage() }
-        }
-        SettingRow("设备图库", "${vm.deviceItems().size} 张", enabled = !busy) { vm.openDeviceGallery() }
 
+        DeviceSectionLabel("设备配置")
         val carouselRowShape = RoundedCornerShape(14.dp)
         Row(
             modifier = Modifier
@@ -183,35 +162,37 @@ fun ColumnScope.DevicePageScreen(
                 }
             }
         }
+        if (state.bound.isNotEmpty()) {
+            SettingRow("设备网络", "加密连接", enabled = !busy) { vm.openNetworkPage() }
+        }
 
-        val br = state.status?.brightness ?: -1
-        if (br >= 0) {
-            var sliderValue by remember { mutableFloatStateOf(br.toFloat().coerceIn(20f, 100f)) }
-            LaunchedEffect(br, busy) {
-                if (!busy) sliderValue = br.toFloat().coerceIn(20f, 100f)
-            }
-            Text("屏幕亮度 ${sliderValue.roundToInt()}%", color = BadgeColors.Muted, modifier = Modifier.align(Alignment.Start))
-            BadgeSlider(
-                value = sliderValue,
-                onValueChange = { sliderValue = (it / 5f).roundToInt() * 5f },
-                onValueChangeFinished = {
-                    vm.control("B${sliderValue.roundToInt()}")
-                    if (!vm.ui.value.operation) {
-                        sliderValue = br.toFloat().coerceIn(20f, 100f)
-                    }
-                },
-                enabled = !busy,
-                valueRange = 20f..100f,
-                steps = 15
+        DeviceSectionLabel("蓝牙测速与诊断")
+        if (state.speedResult.isNotEmpty()) {
+            Text(
+                text = state.speedResult,
+                fontSize = 13.sp,
+                color = BadgeColors.Pink,
+                modifier = Modifier.align(Alignment.Start)
             )
         }
-
-        val muted = state.status?.muted ?: -1
-        if (muted >= 0) {
-            SettingRow("静音", if (muted == 1) "开" else "关", enabled = !busy) {
-                vm.control(if (muted == 1) "M0" else "M1")
-            }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            SettingTile(
+                label = "发图测速",
+                value = if (state.testing && !state.testingRead) "${state.sentPercent}%" else "手机 → 吧唧",
+                enabled = !busy,
+                modifier = Modifier.weight(1f)
+            ) { vm.testSpeed() }
+            SettingTile(
+                label = "回读测速",
+                value = if (state.testing && state.testingRead) "${state.sentPercent}%" else "吧唧 → 手机",
+                enabled = !busy,
+                modifier = Modifier.weight(1f)
+            ) { vm.testReadSpeed() }
         }
+
         TextButton(enabled = !state.testing, onClick = { vm.ble.disconnect() }) {
             Text("断开连接", color = BadgeColors.Pink)
         }
@@ -225,26 +206,74 @@ fun ColumnScope.DevicePageScreen(
 }
 
 @Composable
+private fun ColumnScope.DeviceSectionLabel(text: String) {
+    Text(
+        text = text,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Medium,
+        color = BadgeColors.Muted,
+        modifier = Modifier
+            .align(Alignment.Start)
+            .padding(start = 6.dp, top = 6.dp)
+    )
+}
+
+@Composable
 fun ColumnScope.DeviceGalleryEditScreen(state: BadgeUiState, vm: BadgeViewModel) {
     val slot = state.editSlot
     if (slot <= 0) return
     val preview = state.previews[slot]
+    val editGifFile = state.previewGifPaths[slot]?.let { File(it) }?.takeIf { it.isFile }
+    val editIsG2 = slot in state.g2CoverSlots
     var lightboxOpen by rememberSaveable(slot) { mutableStateOf(false) }
-    if (preview != null) {
+    if (editGifFile != null || preview != null) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Image(
-                bitmap = preview.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .size(158.dp)
-                    .clip(CircleShape)
-                    .clickable { lightboxOpen = true }
+            if (editGifFile != null) {
+                Box(
+                    modifier = Modifier
+                        .size(158.dp)
+                        .clickable { lightboxOpen = true }
+                ) {
+                    GifCircleImage(
+                        file = editGifFile,
+                        maxEdgePx = 466,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    GifBadgePill(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(6.dp)
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(158.dp)
+                        .clickable { lightboxOpen = true }
+                ) {
+                    Image(
+                        bitmap = preview!!.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize().clip(CircleShape)
+                    )
+                    if (editIsG2) {
+                        GifCoverPill(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = if (editIsG2) "大动图（蓝牙暂仅同步封面）· 点击查看大图" else "点击图片查看大图",
+                color = BadgeColors.Muted,
+                fontSize = 12.sp
             )
-            Text("点击图片查看大图", color = BadgeColors.Muted, fontSize = 12.sp)
         }
     }
     if (lightboxOpen) {
@@ -363,6 +392,8 @@ fun DeviceGalleryGridScreen(
                 slot = slot,
                 vm = vm,
                 preview = state.previews[slot],
+                gifPath = state.previewGifPaths[slot],
+                isG2Cover = slot in state.g2CoverSlots,
                 title = vm.titleForSlot(slot),
                 slotTitle = BadgeProtocol.slotStateLabel(state.status, slot),
                 replacing = state.replacing,
@@ -394,10 +425,32 @@ private fun CenteredRow(content: @Composable () -> Unit) {
 }
 
 @Composable
+private fun GifCoverPill(modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xB8000000))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = "GIF 封面",
+            color = Color.White,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
 private fun DeviceSlotCard(
     slot: Int,
     vm: BadgeViewModel,
     preview: Bitmap?,
+    gifPath: String?,
+    isG2Cover: Boolean,
     title: String,
     slotTitle: String,
     replacing: Boolean,
@@ -406,6 +459,7 @@ private fun DeviceSlotCard(
     onOpenPreview: () -> Unit
 ) {
     val cardShape = RoundedCornerShape(18.dp)
+    val gifFile = gifPath?.let { File(it) }?.takeIf { it.isFile }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -417,20 +471,44 @@ private fun DeviceSlotCard(
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         val previewClick = Modifier.clickable { onOpenPreview() }
-        if (preview != null) {
-            Image(
-                bitmap = preview.asImageBitmap(),
-                contentDescription = null,
-                contentScale = ContentScale.Crop,
-                modifier = Modifier.size(98.dp).clip(CircleShape).then(previewClick)
-            )
-        } else {
-            Image(
-                painter = painterResource(R.drawable.ic_device),
-                contentDescription = null,
-                modifier = Modifier.size(98.dp).clip(CircleShape).then(previewClick)
-                    .alpha(if (BadgeColors.IsDark) 0.45f else 0.72f)
-            )
+        Box(modifier = Modifier.size(98.dp).then(previewClick)) {
+            when {
+                gifFile != null -> {
+                    GifCircleImage(
+                        file = gifFile,
+                        maxEdgePx = 240,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    GifBadgePill(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(2.dp)
+                    )
+                }
+                preview != null -> {
+                    Image(
+                        bitmap = preview.asImageBitmap(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize().clip(CircleShape)
+                    )
+                    if (isG2Cover) {
+                        GifCoverPill(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(2.dp)
+                        )
+                    }
+                }
+                else -> {
+                    Image(
+                        painter = painterResource(R.drawable.ic_device),
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize().clip(CircleShape)
+                            .alpha(if (BadgeColors.IsDark) 0.45f else 0.72f)
+                    )
+                }
+            }
         }
         Text(
             text = title,
@@ -480,7 +558,7 @@ private fun DeviceSlotCard(
 }
 
 @Composable
-private fun DeviceImageLightbox(
+internal fun DeviceImageLightbox(
     initialSlot: Int,
     state: BadgeUiState,
     vm: BadgeViewModel,
@@ -496,10 +574,14 @@ private fun DeviceImageLightbox(
     val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { slots.size })
     val currentSlot = slots.getOrElse(pagerState.currentPage) { slots.first() }
     val currentPreview = state.previews[currentSlot]
+    val currentGifFile = state.previewGifPaths[currentSlot]?.let { File(it) }?.takeIf { it.isFile }
+    val isCurrentG2 = currentSlot in state.g2CoverSlots
     val currentLabel = BadgeProtocol.slotStateLabel(state.status, currentSlot)
     var circleMask by rememberSaveable { mutableStateOf(true) }
     val resText = when {
+        currentGifFile != null -> "GIF 动图"
         currentPreview == null -> "未同步预览"
+        isCurrentG2 -> "${currentPreview.width}×${currentPreview.height} · 大动图仅封面"
         isHdPreviewWidth(currentPreview.width) -> "${currentPreview.width}×${currentPreview.height}"
         else -> "${currentPreview.width}×${currentPreview.height} 缩略图"
     }
@@ -606,7 +688,20 @@ private fun DeviceImageLightbox(
                                 },
                             contentAlignment = Alignment.Center
                         ) {
-                            if (bmp != null) {
+                            val slotGifFile = state.previewGifPaths[slot]?.let { File(it) }?.takeIf { it.isFile }
+                            if (slotGifFile != null) {
+                                GifCircleImage(
+                                    file = slotGifFile,
+                                    maxEdgePx = 466,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .graphicsLayer {
+                                            val scale = if (zoomed) 1.8f else 1f
+                                            scaleX = scale
+                                            scaleY = scale
+                                        }
+                                )
+                            } else if (bmp != null) {
                                 Image(
                                     bitmap = bmp.asImageBitmap(),
                                     contentDescription = null,

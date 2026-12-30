@@ -11,6 +11,8 @@ import com.pengtou.badgelite.data.ai.GenerateResult
 import com.pengtou.badgelite.data.ai.ModelsResult
 import com.pengtou.badgelite.data.ble.BadgeBleListener
 import com.pengtou.badgelite.data.ble.BadgeBleManager
+import com.pengtou.badgelite.data.ble.DeviceSlotMediaKind
+import com.pengtou.badgelite.data.ble.DeviceThumbnailResult
 import com.pengtou.badgelite.data.ble.ThumbnailInterruptedException
 import com.pengtou.badgelite.data.cast.WifiCastServer
 import com.pengtou.badgelite.data.image.BadgeFrameStyle
@@ -35,6 +37,7 @@ import com.pengtou.badgelite.protocol.JpegValidator
 import com.pengtou.badgelite.protocol.NearbyNetwork
 import com.pengtou.badgelite.protocol.PictureMeta
 import com.pengtou.badgelite.protocol.UpdateProtocol
+import com.pengtou.badgelite.protocol.WofiGifCodec
 import com.pengtou.badgelite.ui.theme.WorkBitmapCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -107,6 +110,9 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     private var stopBatch: Boolean = false
     private var preparedId: Int = -1
     private var preparedFrame: ByteArray? = null
+    private var preparedGifJpeg: ByteArray? = null
+    private var preparedGifBytes: ByteArray? = null
+    private var preparedCoverBitmap: Bitmap? = null
 
     // Favorite toggle reconciliation state; only touched on the main thread.
     private var favoritesFromDisk: List<Int> = emptyList()
@@ -135,6 +141,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                             bound = id,
                             selectedName = if (id.isNotEmpty()) name else st.selectedName,
                             lastImage = if (resetLast) null else st.lastImage,
+                            lastGifPath = if (resetLast) null else st.lastGifPath,
                             lastName = if (resetLast) "" else st.lastName
                         )
                     }
@@ -159,6 +166,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                                 bleInfo = message,
                                 status = null,
                                 previews = emptyMap(),
+                                previewGifPaths = emptyMap(),
+                                g2CoverSlots = emptySet(),
                                 metadata = emptyMap(),
                                 editSlot = 0,
                                 syncMessage = "",
@@ -354,7 +363,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         if (st.settingsOpen && st.configuring) return
         if (st.privacyOpen && st.storageBusy) return
         endSelection()
-        if (st.deviceOpen) closeDevice()
+        if (st.deviceOpen || st.galleryOpen || st.editSlot > 0 || st.networkPage) closeDevice()
         closeAiConfig()
         _ui.update {
             it.copy(
@@ -449,14 +458,23 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 null
             }
+            var cachedGifPath: String? = null
+            var cachedG2 = false
+            var cachedMediaKnown = false
+            if (inMemory == null && preview != null && meta != null) {
+                cachedGifPath = galleryCache.loadGifFile(dev, meta)?.absolutePath
+                cachedG2 = cachedGifPath == null && galleryCache.hasG2Marker(dev, meta)
+                cachedMediaKnown = true
+            }
 
             var fetchedFromDevice = false
+            var fetchedResult: DeviceThumbnailResult? = null
             if (preview == null && status.thumbnail) {
                 if (status.thumbBurst) {
                     if (!hdInCooldown) {
                         _ui.update { it.copy(homeHdProgress = 0) }
                         val fetched = try {
-                            ble.thumbnail(
+                            ble.thumbnailResult(
                                 slot = slot,
                                 full = true,
                                 expectedCrc = meta?.crc.orEmpty(),
@@ -477,7 +495,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                             _ui.update { it.copy(homeHdProgress = -1) }
                         }
                         if (fetched != null) {
-                            preview = fetched
+                            fetchedResult = fetched
+                            preview = fetched.bitmap
                             fetchedFromDevice = true
                             homeThumbFailKey = null
                             homeHdFailKey = null
@@ -491,7 +510,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         nowMs - homeThumbFailAtMs < HOME_THUMB_RETRY_COOLDOWN_MS
                     if (!inCooldown) {
                         val fetched = try {
-                            ble.thumbnail(
+                            ble.thumbnailResult(
                                 slot = slot,
                                 shouldContinue = { homePollValid(gen, dev) && _ui.value.status?.slot == slot }
                             )
@@ -503,7 +522,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                             null
                         }
                         if (fetched != null) {
-                            preview = fetched
+                            fetchedResult = fetched
+                            preview = fetched.bitmap
                             fetchedFromDevice = true
                             homeThumbFailKey = null
                         } else {
@@ -516,6 +536,15 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
             val finalPreview = preview
             val finalMeta = meta
+            val fetchedMedia = if (fetchedFromDevice && fetchedResult != null) {
+                persistDeviceMedia(
+                    dev = dev,
+                    meta = finalMeta,
+                    slot = slot,
+                    result = fetchedResult,
+                    isHd = isHdPreviewWidth(fetchedResult.bitmap.width)
+                )
+            } else null
             val markLoaded = (finalPreview != null &&
                 (isHdPreviewWidth(finalPreview.width) || !supportsHd || hdInCooldown)) || !status.thumbnail
             var committed = false
@@ -526,6 +555,35 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                             finalPreview != null -> curState.previews + (slot to finalPreview)
                             metaChanged -> curState.previews - slot
                             else -> curState.previews
+                        }
+                        val nextGifPaths = when {
+                            fetchedMedia != null && fetchedMedia.first != null ->
+                                curState.previewGifPaths + (slot to fetchedMedia.first!!)
+                            fetchedMedia != null && isHdPreviewWidth(finalPreview?.width ?: 0) ->
+                                curState.previewGifPaths - slot
+                            cachedMediaKnown && cachedGifPath != null ->
+                                curState.previewGifPaths + (slot to cachedGifPath)
+                            cachedMediaKnown && isHdPreviewWidth(finalPreview?.width ?: 0) ->
+                                curState.previewGifPaths - slot
+                            metaChanged -> curState.previewGifPaths - slot
+                            else -> curState.previewGifPaths
+                        }
+                        val nextG2Slots = when {
+                            fetchedMedia != null && fetchedMedia.second -> curState.g2CoverSlots + slot
+                            fetchedMedia != null && isHdPreviewWidth(finalPreview?.width ?: 0) ->
+                                curState.g2CoverSlots - slot
+                            cachedMediaKnown && cachedG2 -> curState.g2CoverSlots + slot
+                            cachedMediaKnown && isHdPreviewWidth(finalPreview?.width ?: 0) ->
+                                curState.g2CoverSlots - slot
+                            metaChanged -> curState.g2CoverSlots - slot
+                            else -> curState.g2CoverSlots
+                        }
+                        val nextLastGif = when {
+                            fetchedMedia != null && isHdPreviewWidth(finalPreview?.width ?: 0) ->
+                                fetchedMedia.first
+                            cachedMediaKnown && isHdPreviewWidth(finalPreview?.width ?: 0) ->
+                                cachedGifPath
+                            else -> curState.lastGifPath
                         }
                         val metadata = if (finalMeta != null) {
                             curState.metadata + (slot to finalMeta)
@@ -538,8 +596,11 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         curState.copy(
                             metadata = metadata,
                             previews = previews,
+                            previewGifPaths = nextGifPaths,
+                            g2CoverSlots = nextG2Slots,
                             lastName = name,
-                            lastImage = finalPreview ?: curState.lastImage
+                            lastImage = finalPreview ?: curState.lastImage,
+                            lastGifPath = nextLastGif
                         )
                     }
                     if (markLoaded) {
@@ -574,8 +635,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 _ui.value.status?.slot == slot
             ) {
                 _ui.update { it.copy(homeHdProgress = 0) }
-                val hdBmp = try {
-                    ble.thumbnail(
+                val hdResult = try {
+                    ble.thumbnailResult(
                         slot = slot,
                         full = true,
                         expectedCrc = finalMeta?.crc.orEmpty(),
@@ -597,6 +658,14 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 } finally {
                     _ui.update { it.copy(homeHdProgress = -1) }
                 }
+                val hdBmp = hdResult.bitmap
+                val hdMedia = persistDeviceMedia(
+                    dev = dev,
+                    meta = finalMeta,
+                    slot = slot,
+                    result = hdResult,
+                    isHd = true
+                )
                 homeHdFailKey = null
                 var hdCommitted = false
                 synchronized(stateLock) {
@@ -604,7 +673,18 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                         _ui.update { curState ->
                             curState.copy(
                                 previews = curState.previews + (slot to hdBmp),
-                                lastImage = hdBmp
+                                previewGifPaths = if (hdMedia.first != null) {
+                                    curState.previewGifPaths + (slot to hdMedia.first!!)
+                                } else {
+                                    curState.previewGifPaths - slot
+                                },
+                                g2CoverSlots = if (hdMedia.second) {
+                                    curState.g2CoverSlots + slot
+                                } else {
+                                    curState.g2CoverSlots - slot
+                                },
+                                lastImage = hdBmp,
+                                lastGifPath = hdMedia.first
                             )
                         }
                         loadedSlot = slot
@@ -688,7 +768,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startBleScanAfterPermission() {
-        if (_ui.value.deviceOpen) {
+        if (_ui.value.deviceOpen || _ui.value.tab == 0) {
             _ui.update { it.copy(devices = emptyList()) }
             ble.scan()
         }
@@ -896,8 +976,45 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         _ui.update {
             it.copy(
                 previews = it.previews - slot,
+                previewGifPaths = it.previewGifPaths - slot,
+                g2CoverSlots = it.g2CoverSlots - slot,
                 metadata = it.metadata - slot
             )
+        }
+    }
+
+    private suspend fun persistDeviceMedia(
+        dev: String,
+        meta: PictureMeta?,
+        slot: Int,
+        result: DeviceThumbnailResult,
+        isHd: Boolean
+    ): Pair<String?, Boolean> = when (result.mediaKind) {
+        DeviceSlotMediaKind.GIF_EMBEDDED -> {
+            val bytes = result.gifBytes
+            val path = if (bytes != null) {
+                if (meta != null) {
+                    galleryCache.saveGif(dev, meta, bytes)?.absolutePath
+                } else {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            val dir = File(container.appContext.cacheDir, "slot_gif").apply { mkdirs() }
+                            val f = File(dir, "slot_$slot.gif")
+                            f.writeBytes(bytes)
+                            f.absolutePath
+                        }.getOrNull()
+                    }
+                }
+            } else null
+            path to false
+        }
+        DeviceSlotMediaKind.GIF_COVER_ONLY -> {
+            if (meta != null) galleryCache.saveG2Marker(dev, meta)
+            null to true
+        }
+        DeviceSlotMediaKind.STATIC -> {
+            if (isHd && meta != null) galleryCache.clearMediaVariants(dev, meta)
+            null to false
         }
     }
 
@@ -966,6 +1083,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                                     val crcChanged = state.metadata[id]?.crc != m.crc
                                     state.copy(
                                         previews = if (crcChanged) state.previews - id else state.previews,
+                                        previewGifPaths = if (crcChanged) state.previewGifPaths - id else state.previewGifPaths,
+                                        g2CoverSlots = if (crcChanged) state.g2CoverSlots - id else state.g2CoverSlots,
                                         metadata = (if (crcChanged) state.metadata - id else state.metadata) + (m.slot to m)
                                     )
                                 }
@@ -984,11 +1103,27 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                                 null
                             }
                             if (cached != null) {
+                                val cachedGifPath = galleryCache.loadGifFile(dev, m)?.absolutePath
+                                val cachedG2 = cachedGifPath == null && galleryCache.hasG2Marker(dev, m)
                                 val accepted = synchronized(stateLock) {
                                     if (!syncSessionValid(token)) {
                                         false
                                     } else {
-                                        _ui.update { it.copy(previews = it.previews + (id to cached)) }
+                                        _ui.update {
+                                            it.copy(
+                                                previews = it.previews + (id to cached),
+                                                previewGifPaths = if (cachedGifPath != null) {
+                                                    it.previewGifPaths + (id to cachedGifPath)
+                                                } else {
+                                                    it.previewGifPaths - id
+                                                },
+                                                g2CoverSlots = if (cachedG2) {
+                                                    it.g2CoverSlots + id
+                                                } else {
+                                                    it.g2CoverSlots - id
+                                                }
+                                            )
+                                        }
                                         true
                                     }
                                 }
@@ -1041,8 +1176,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                             )
                         }
                         val metaForSlot = synchronized(stateLock) { _ui.value.metadata[id] }
-                        val bmp = try {
-                            ble.thumbnail(
+                        val result = try {
+                            ble.thumbnailResult(
                                 slot = id,
                                 full = hd,
                                 expectedCrc = if (hd) metaForSlot?.crc.orEmpty() else "",
@@ -1065,12 +1200,30 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                             lastError = (e.message?.takeIf { msg -> msg.isNotBlank() } ?: "读取失败")
                             null
                         }
-                        if (bmp == null) continue
+                        if (result == null) continue
+                        val bmp = result.bitmap
+                        val isResultHd = isHdPreviewWidth(bmp.width)
+                        val meta = synchronized(stateLock) { _ui.value.metadata[id] }
+                        val media = persistDeviceMedia(dev, meta, id, result, isResultHd)
                         val accepted = synchronized(stateLock) {
                             if (!syncSessionValid(token)) {
                                 false
                             } else {
-                                _ui.update { it.copy(previews = it.previews + (id to bmp)) }
+                                _ui.update {
+                                    it.copy(
+                                        previews = it.previews + (id to bmp),
+                                        previewGifPaths = when {
+                                            media.first != null -> it.previewGifPaths + (id to media.first!!)
+                                            isResultHd -> it.previewGifPaths - id
+                                            else -> it.previewGifPaths
+                                        },
+                                        g2CoverSlots = when {
+                                            media.second -> it.g2CoverSlots + id
+                                            isResultHd -> it.g2CoverSlots - id
+                                            else -> it.g2CoverSlots
+                                        }
+                                    )
+                                }
                                 true
                             }
                         }
@@ -1079,7 +1232,6 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                             return@launch
                         }
                         fetchedCount++
-                        val meta = synchronized(stateLock) { _ui.value.metadata[id] }
                         if (meta != null) {
                             try {
                                 galleryCache.save(dev, meta, bmp)
@@ -1132,17 +1284,46 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     _ui.value.galleryOpen && (!fromEditor || _ui.value.editSlot == slot)
             }
             try {
-                val bmp = ble.thumbnail(
+                val result = ble.thumbnailResult(
                     slot = slot,
                     full = true,
                     expectedCrc = meta?.crc.orEmpty(),
                     progress = { pct -> _ui.update { it.copy(hdProgress = pct) } },
                     shouldContinue = pageValid
                 )
+                val bmp = result.bitmap
                 if (token != syncGeneration.get()) { bmp.recycle(); return@launch }
-                putPreview(slot, bmp)
+                val media = persistDeviceMedia(dev, meta, slot, result, isHd = true)
+                synchronized(stateLock) {
+                    if (token == syncGeneration.get()) {
+                        _ui.update { st ->
+                            val isCurrentHome = st.status?.slot == slot
+                            st.copy(
+                                previews = st.previews + (slot to bmp),
+                                previewGifPaths = if (media.first != null) {
+                                    st.previewGifPaths + (slot to media.first!!)
+                                } else {
+                                    st.previewGifPaths - slot
+                                },
+                                g2CoverSlots = if (media.second) {
+                                    st.g2CoverSlots + slot
+                                } else {
+                                    st.g2CoverSlots - slot
+                                },
+                                lastImage = if (isCurrentHome) bmp else st.lastImage,
+                                lastGifPath = if (isCurrentHome) media.first else st.lastGifPath
+                            )
+                        }
+                    }
+                }
                 if (meta != null) galleryCache.save(dev, meta, bmp)
-                if (pageValid()) note("已更新高清预览")
+                if (pageValid()) note(
+                    when (result.mediaKind) {
+                        DeviceSlotMediaKind.GIF_EMBEDDED -> "已更新动图预览"
+                        DeviceSlotMediaKind.GIF_COVER_ONLY -> "已更新大动图封面（蓝牙暂仅同步封面）"
+                        DeviceSlotMediaKind.STATIC -> "已更新高清预览"
+                    }
+                )
             } catch (_: ThumbnailInterruptedException) {
                 return@launch
             } catch (ce: CancellationException) {
@@ -1536,7 +1717,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             note("所选图片中没有可删除的自建作品")
             return
         }
-        val fallback = if (st.current in deletable) "首页预览将恢复默认主题图。" else ""
+        val fallback = if (st.current in deletable) "吧唧页预览将恢复默认主题图。" else ""
         _ui.update {
             it.copy(
                 dialog = ConfirmDialogState(
@@ -1617,7 +1798,7 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun requestDeleteWork(id: Int) {
         if (id < LocalWorksLogic.THEME_TITLES.size || id !in _ui.value.favorites) return
-        val fallback = if (_ui.value.current == id) "首页将恢复默认主题图。" else ""
+        val fallback = if (_ui.value.current == id) "吧唧页预览将恢复默认主题图。" else ""
         _ui.update {
             it.copy(
                 dialog = ConfirmDialogState(
@@ -1649,25 +1830,46 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun chooseSlotAndSend(id: Int) {
         val st = _ui.value
-        if (LocalWorksLogic.isGifWork(id, st.photos)) {
-            note("GIF 蓝牙同步待固件协议接入后支持")
-            return
-        }
         if (st.sending || st.operation) return
+        val isGif = LocalWorksLogic.isGifWork(id, st.photos)
         _ui.update { it.copy(operation = true) }
         viewModelScope.launch {
             try {
                 preparedFrame = null
+                preparedGifJpeg = null
+                preparedGifBytes = null
+                preparedCoverBitmap = null
                 preparedId = -1
-                val frame = try {
-                    imageProcessor.prepareFrame(id, _ui.value.photos)
-                } catch (e: Throwable) {
-                    note(e.message ?: "读取图片失败")
-                    return@launch
+                if (isGif) {
+                    val prep = try {
+                        imageProcessor.prepareWofiG1Jpeg(id, _ui.value.photos)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Throwable) {
+                        note(e.message ?: "读取动图失败")
+                        return@launch
+                    }
+                    if (_ui.value.detail != id || _ui.value.deviceOpen) {
+                        if (!prep.coverBitmap.isRecycled) prep.coverBitmap.recycle()
+                        return@launch
+                    }
+                    preparedGifJpeg = prep.jpegBytes
+                    preparedGifBytes = prep.gifBytes
+                    preparedCoverBitmap = prep.coverBitmap
+                    preparedId = id
+                } else {
+                    val frame = try {
+                        imageProcessor.prepareFrame(id, _ui.value.photos)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Throwable) {
+                        note(e.message ?: "读取图片失败")
+                        return@launch
+                    }
+                    if (_ui.value.detail != id || _ui.value.deviceOpen) return@launch
+                    preparedFrame = frame
+                    preparedId = id
                 }
-                if (_ui.value.detail != id || _ui.value.deviceOpen) return@launch
-                preparedFrame = frame
-                preparedId = id
                 if (!_ui.value.connected) { openDevice(); return@launch }
                 val gen = syncGeneration.get()
                 val refreshed = ble.refresh()
@@ -1679,6 +1881,8 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 _ui.update { it.copy(replacing = true, galleryOpen = true, deviceOpen = true) }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 note("读取槽位失败，请重新连接吧唧")
             } finally {
@@ -1718,17 +1922,43 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
         val st = _ui.value
         if (!st.connected || st.sending || st.operation || st.detail != id) return
         stopBatch = false
+        val isGif = LocalWorksLogic.isGifWork(id, st.photos)
         _ui.update { it.copy(sentPercent = 0, sending = true, transferBytes = 0) }
         viewModelScope.launch {
             val start = System.currentTimeMillis()
             try {
-                val frame = if (preparedId == id && preparedFrame != null) preparedFrame!!
-                else imageProcessor.prepareFrame(id, _ui.value.photos)
-                preparedFrame = null
-                if (stopBatch) throw IllegalStateException("已停止")
-                invalidatePreview(slot)
-                val crc = ble.upload(slot, frame)
-                rememberUpload(slot, id, crc, frame)
+                if (isGif) {
+                    val jpeg: ByteArray
+                    val gifBytes: ByteArray
+                    val coverBmp: Bitmap
+                    if (preparedId == id && preparedGifJpeg != null && preparedGifBytes != null && preparedCoverBitmap != null) {
+                        jpeg = preparedGifJpeg!!
+                        gifBytes = preparedGifBytes!!
+                        coverBmp = preparedCoverBitmap!!
+                    } else {
+                        val prep = imageProcessor.prepareWofiG1Jpeg(id, _ui.value.photos)
+                        jpeg = prep.jpegBytes
+                        gifBytes = prep.gifBytes
+                        coverBmp = prep.coverBitmap
+                    }
+                    preparedGifJpeg = null
+                    preparedGifBytes = null
+                    preparedCoverBitmap = null
+                    preparedId = -1
+                    if (stopBatch) throw IllegalStateException("已停止")
+                    invalidatePreview(slot)
+                    val crc = ble.uploadJpeg(slot, jpeg)
+                    rememberUploadGif(slot, id, crc, coverBmp, gifBytes)
+                } else {
+                    val frame = if (preparedId == id && preparedFrame != null) preparedFrame!!
+                    else imageProcessor.prepareFrame(id, _ui.value.photos)
+                    preparedFrame = null
+                    preparedId = -1
+                    if (stopBatch) throw IllegalStateException("已停止")
+                    invalidatePreview(slot)
+                    val crc = ble.upload(slot, frame)
+                    rememberUpload(slot, id, crc, frame)
+                }
                 val chosenSaved = saveChosenSafely(id)
                 _ui.update { it.copy(sending = false) }
                 goTab(0)
@@ -1759,9 +1989,26 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 val cur = _ui.value
                 if (!cur.selecting || cur.selected.isEmpty() || cur.deviceOpen) return@launch
                 val ids = cur.selected.toList()
-                if (ids.any { LocalWorksLogic.isGifWork(it, cur.photos) }) {
-                    note("所选作品包含 GIF 动图，蓝牙同步待固件协议接入后支持")
-                    return@launch
+                for (id in ids) {
+                    if (!LocalWorksLogic.isGifWork(id, cur.photos)) continue
+                    val filename = LocalWorksLogic.workFilenameOf(id, cur.photos) ?: continue
+                    val err = withContext(Dispatchers.IO) {
+                        val file = worksRepo.workFile(filename)
+                        if (file == null || !file.isFile) return@withContext "动图文件不存在"
+                        if (file.length() > WofiGifCodec.G1_MAX_GIF_BYTES.toLong()) {
+                            return@withContext "超过小动图蓝牙上限（64 KB），请移出后改用吧唧 Web 页面上传"
+                        }
+                        try {
+                            WofiGifCodec.inspectForBadge(file.readBytes(), maxBytes = WofiGifCodec.G1_MAX_GIF_BYTES)
+                            null
+                        } catch (e: Throwable) {
+                            e.message ?: "格式不受吧唧支持"
+                        }
+                    }
+                    if (err != null) {
+                        note("「${LocalWorksLogic.workTitle(id, cur.workNames)}」$err")
+                        return@launch
+                    }
                 }
                 val plan = BadgeProtocol.planBatchSlots(status, ids)
                 val lines = plan.joinToString("\n") { p ->
@@ -1799,12 +2046,23 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
                 for (i in ids.indices) {
                     _ui.update { it.copy(batchIndex = i, sentPercent = 0, transferBytes = 0) }
                     if (stopBatch) throw IllegalStateException("已停止")
-                    val frame = imageProcessor.prepareFrame(ids[i], _ui.value.photos)
-                    if (stopBatch) throw IllegalStateException("已停止")
-                    invalidatePreview(slots[i])
-                    if (stopBatch) throw IllegalStateException("已停止")
-                    val crc = ble.upload(slots[i], frame, select = false)
-                    rememberUpload(slots[i], ids[i], crc, frame)
+                    if (LocalWorksLogic.isGifWork(ids[i], _ui.value.photos)) {
+                        val prep = imageProcessor.prepareWofiG1Jpeg(ids[i], _ui.value.photos)
+                        if (stopBatch) {
+                            if (!prep.coverBitmap.isRecycled) prep.coverBitmap.recycle()
+                            throw IllegalStateException("已停止")
+                        }
+                        invalidatePreview(slots[i])
+                        val crc = ble.uploadJpeg(slots[i], prep.jpegBytes, select = false)
+                        rememberUploadGif(slots[i], ids[i], crc, prep.coverBitmap, prep.gifBytes)
+                    } else {
+                        val frame = imageProcessor.prepareFrame(ids[i], _ui.value.photos)
+                        if (stopBatch) throw IllegalStateException("已停止")
+                        invalidatePreview(slots[i])
+                        if (stopBatch) throw IllegalStateException("已停止")
+                        val crc = ble.upload(slots[i], frame, select = false)
+                        rememberUpload(slots[i], ids[i], crc, frame)
+                    }
                     completed++
                 }
                 try {
@@ -1863,12 +2121,67 @@ class BadgeViewModel(application: Application) : AndroidViewModel(application) {
             val bmp = withContext(Dispatchers.Default) {
                 imageProcessor.rgb565LeToBitmap(frame, JpegValidator.EDGE)
             }
-            if (token == syncGeneration.get()) putPreview(slot, bmp)
+            if (token == syncGeneration.get()) {
+                _ui.update {
+                    it.copy(
+                        previews = it.previews + (slot to bmp),
+                        previewGifPaths = it.previewGifPaths - slot,
+                        g2CoverSlots = it.g2CoverSlots - slot,
+                        lastImage = bmp,
+                        lastGifPath = null
+                    )
+                }
+            }
             galleryCache.save(dev, meta, bmp)
+            galleryCache.clearMediaVariants(dev, meta)
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
             note("图片已发送，预览可稍后重新同步")
+        }
+    }
+
+    private suspend fun rememberUploadGif(
+        slot: Int,
+        id: Int,
+        crc: String,
+        coverBmp: Bitmap,
+        gifBytes: ByteArray
+    ) {
+        if (_ui.value.status?.metadata != true || crc.isEmpty()) return
+        val token = syncGeneration.get()
+        val dev = deviceId
+        val meta = PictureMeta(slot = slot, crc = crc, name = workName(id))
+        try {
+            ble.rename(meta, meta.name)
+            if (token == syncGeneration.get()) putMeta(meta)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            note("动图已发送，名称未同步，可在设备图库改名")
+        }
+        try {
+            val gifPath = galleryCache.saveGif(dev, meta, gifBytes)?.absolutePath
+            galleryCache.save(dev, meta, coverBmp)
+            if (token == syncGeneration.get()) {
+                _ui.update {
+                    it.copy(
+                        previews = it.previews + (slot to coverBmp),
+                        previewGifPaths = if (gifPath != null) {
+                            it.previewGifPaths + (slot to gifPath)
+                        } else {
+                            it.previewGifPaths - slot
+                        },
+                        g2CoverSlots = it.g2CoverSlots - slot,
+                        lastImage = coverBmp,
+                        lastGifPath = gifPath
+                    )
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            note("动图已发送，预览可稍后重新同步")
         }
     }
 

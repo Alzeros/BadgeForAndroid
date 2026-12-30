@@ -393,8 +393,8 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
     } else {
         val isGif = LocalWorksLogic.isGifWork(id, state.photos)
         PrimaryActionButton(
-            label = if (isGif) "发送到我的吧唧（GIF 同步待接入）" else "发送到我的吧唧",
-            enabled = !state.operation && !isGif
+            label = "发送到我的吧唧",
+            enabled = !state.operation
         ) { vm.chooseSlotAndSend(id) }
         PrimaryActionButton(
             label = if (isGif) "万人同频（暂不支持 GIF）" else "万人同频",
@@ -435,7 +435,7 @@ fun ColumnScope.DetailScreen(state: BadgeUiState, vm: BadgeViewModel) {
                 Text(if (isGif) "分享动图" else "分享图片", fontSize = 14.sp, maxLines = 1)
             }
         }
-        SettingRow("设为首页预览", "仅手机", enabled = !state.operation) { vm.setHomePreview(id) }
+        SettingRow("设为吧唧页预览", "未连接时展示", enabled = !state.operation) { vm.setHomePreview(id) }
         if (id < themeCount) {
             val isFav = id in state.favorites
             SettingRow(if (isFav) "取消收藏" else "收藏", "") { vm.toggleFavoriteTheme(id) }

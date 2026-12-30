@@ -3,6 +3,7 @@ package com.pengtou.badgelite.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -59,9 +60,9 @@ import com.pengtou.badgelite.ui.theme.BadgeColors
 import com.pengtou.badgelite.ui.theme.SearchIconButton
 import com.pengtou.badgelite.ui.theme.secondaryButtonBorder
 
-private val TAB_LABELS = listOf("首页", "图库", "创作", "碰一碰", "我的")
+private val TAB_LABELS = listOf("吧唧", "图库", "创作", "碰一碰", "我的")
 private val TAB_ICONS = listOf(
-    R.drawable.ic_home,
+    R.drawable.ic_device,
     R.drawable.ic_grid,
     R.drawable.ic_plus,
     R.drawable.ic_tap,
@@ -112,7 +113,7 @@ fun MainScaffold(
             title = if (state.replacing) "选择要替换的图片" else "设备图库",
             backEnabled = true
         ) { vm.closeSlotEditOrGallery() }
-        state.deviceOpen -> SubpageHeader("我的设备", backEnabled = !state.testing) { vm.closeDevice() }
+        state.deviceOpen -> SubpageHeader("设备管理", backEnabled = !state.testing) { vm.closeDevice() }
         state.settingsOpen -> SubpageHeader("AI 服务设置", backEnabled = !state.configuring) { vm.closeAiConfig() }
         state.privacyOpen -> SubpageHeader("隐私与数据", backEnabled = !state.storageBusy) { vm.closePrivacyPage() }
         state.detail >= 0 && state.editingName && state.detail >= themeCount ->
@@ -198,9 +199,9 @@ fun MainScaffold(
                     val topPad = if (subpageHeader != null) 10.dp else 8.dp
                     val bottomPad = if (subpageHeader != null) 20.dp else 14.dp
                     val bodyMinHeight = (contentHeight - topPad - bottomPad - titleBlockHeight).coerceAtLeast(0.dp)
-                    // 仅空状态（碰一碰）、首页及批量发送聚焦页垂直居中；
+                    // 仅空状态（碰一碰）、吧唧主屏（无候选列表时）及批量发送聚焦页垂直居中；
                     // 二级页、创作页与「我的」设置页固定顶对齐，避免标题下方出现大段空白。
-                    val centerBody = (isTabPage && (state.tab == 0 || state.tab == 3)) ||
+                    val centerBody = (isTabPage && ((state.tab == 0 && (state.connected || state.devices.isEmpty())) || state.tab == 3)) ||
                         (subpageHeader == null && state.tab == 1 && state.sending)
 
                     Column(
@@ -211,16 +212,41 @@ fun MainScaffold(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         if (isTabPage) {
-                            Text(
-                                text = TAB_LABELS[state.tab],
-                                color = BadgeColors.TextPrimary,
-                                fontSize = 25.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
+                            Row(
                                 modifier = Modifier
-                                    .align(Alignment.Start)
-                                    .padding(bottom = 10.dp)
-                            )
+                                    .fillMaxWidth()
+                                    .padding(bottom = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = TAB_LABELS[state.tab],
+                                    color = BadgeColors.TextPrimary,
+                                    fontSize = 25.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (state.tab == 0 && (state.connected || state.bound.isNotEmpty())) {
+                                    val pillShape = RoundedCornerShape(999.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(pillShape)
+                                            .background(BadgeColors.Panels)
+                                            .border(1.dp, BadgeColors.PanelBorder, pillShape)
+                                            .clickable { vm.openDevice() }
+                                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                                    ) {
+                                        Text(
+                                            text = "设备管理 ›",
+                                            color = BadgeColors.TextMain,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
                         }
                         Box(
                             modifier = Modifier
@@ -241,7 +267,7 @@ fun MainScaffold(
                                     state.settingsOpen -> AiSettingsScreen(state, vm)
                                     state.privacyOpen -> PrivacyDataScreen(state, vm, onOpenAppSettings)
                                     state.detail >= 0 -> DetailScreen(state, vm)
-                                    state.tab == 0 -> HomeScreen(state, vm, bodyMinHeight)
+                                    state.tab == 0 -> HomeScreen(state, vm, bodyMinHeight, onRequestBleScan, onRequestBleReconnect)
                                     state.tab == 1 -> GallerySendingScreen(state, vm)
                                     state.tab == 2 -> CreationScreen(state, vm, onPickPhoto, onTakePhoto)
                                     state.tab == 3 -> TapPlaceholderScreen()
